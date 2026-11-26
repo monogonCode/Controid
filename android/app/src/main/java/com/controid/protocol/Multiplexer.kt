@@ -24,7 +24,7 @@ import kotlinx.coroutines.selects.select
 interface MultiplexerListener {
     suspend fun onControlMessage(msg: ControlMessage)
     suspend fun onDataFrame(frame: Frame)
-    suspend fun onStreamAborted(streamId: Int, reason: String) {}
+    suspend fun onStreamAborted(channelId: Byte, streamId: Int, reason: String) {}
     suspend fun onDisconnected(error: Throwable?) {}
 }
 
@@ -34,7 +34,8 @@ class Multiplexer(
     private val listener: MultiplexerListener,
     private val codec: ProtocolCodec = ProtocolCodec(),
     highPriorityCapacity: Int = 256,
-    lowPriorityCapacity: Int = 128
+    lowPriorityCapacity: Int = 128,
+    mediaCapacity: Int = 48
 ) : Closeable {
 
     private data class StreamState(
@@ -48,6 +49,7 @@ class Multiplexer(
 
     private val highPriorityChannel = Channel<Frame>(highPriorityCapacity)
     private val lowPriorityChannel = Channel<Frame>(lowPriorityCapacity)
+    private val mediaChannel = Channel<Frame>(mediaCapacity)
 
     private val activeStreams = ConcurrentHashMap<Int, StreamState>()
     private val deadStreams = ConcurrentHashMap<Int, Long>()
@@ -82,15 +84,17 @@ class Multiplexer(
 
     suspend fun sendFrame(frame: Frame, highPriority: Boolean = isHighPriority(frame)) {
         if (closed.get()) throw IOException("Multiplexer is closed")
-        if (frame.channelId == ProtocolConstants.CHANNEL_CLIP_DATA &&
+        if ((frame.channelId == ProtocolConstants.CHANNEL_CLIP_DATA ||
+                frame.channelId == ProtocolConstants.CHANNEL_FILE_DROP) &&
             (frame.flags.toInt() and ProtocolConstants.FLAG_ABORT.toInt()) == 0
         ) {
             outboundFlowFor(frame.channelId).acquireCredit()
+            if (closed.get()) throw IOException("Multiplexer is closed")
         }
-        if (highPriority) {
-            highPriorityChannel.send(frame)
-        } else {
-            lowPriorityChannel.send(frame)
+        when {
+            highPriority -> highPriorityChannel.send(frame)
+            frame.channelId == ProtocolConstants.CHANNEL_MEDIA_STREAM -> mediaChannel.send(frame)
+            else -> lowPriorityChannel.send(frame)
         }
     }
 
@@ -99,15 +103,26 @@ class Multiplexer(
         return highPriorityChannel.trySend(frame).isSuccess
     }
 
+    fun trySendMedia(frame: Frame): Boolean {
+        if (closed.get()) return false
+        return mediaChannel.trySend(frame).isSuccess
+    }
+
     fun recycle(frame: Frame) {
         codec.recycle(frame)
     }
 
-    private fun isHighPriority(frame: Frame): Boolean =
-        frame.channelId == ProtocolConstants.CHANNEL_CTRL ||
+    private fun isHighPriority(frame: Frame): Boolean {
+        val urgentOrAbort = ProtocolConstants.FLAG_URGENT.toInt() or ProtocolConstants.FLAG_ABORT.toInt()
+        return frame.channelId == ProtocolConstants.CHANNEL_CTRL ||
             frame.channelId == ProtocolConstants.CHANNEL_INPUT_FALLBACK ||
             frame.channelId == ProtocolConstants.CHANNEL_REMOTE_INPUT ||
-            (frame.flags.toInt() and ProtocolConstants.FLAG_URGENT.toInt()) != 0
+            frame.channelId == ProtocolConstants.CHANNEL_CLIP_META ||
+            (frame.flags.toInt() and urgentOrAbort) != 0
+    }
+
+    private fun streamKey(channelId: Byte, sid: Int): Int =
+        ((channelId.toInt() and 0xFF) shl 16) or (sid and 0xFFFF)
 
     private suspend fun runReader() {
         var disconnectError: Throwable? = null
@@ -148,15 +163,16 @@ class Multiplexer(
         }
 
         val sid = frame.streamId.toInt() and 0xFFFF
+        val key = streamKey(frame.channelId, sid)
         val now = System.nanoTime()
 
-        val tombstoneExpiry = deadStreams[sid]
+        val tombstoneExpiry = deadStreams[key]
         if (tombstoneExpiry != null) {
             if (now < tombstoneExpiry) {
                 codec.recycle(frame)
                 return
             }
-            deadStreams.remove(sid, tombstoneExpiry)
+            deadStreams.remove(key, tombstoneExpiry)
         }
 
         val flags = frame.flags.toInt()
@@ -170,7 +186,7 @@ class Multiplexer(
             return
         }
 
-        val state = activeStreams[sid]
+        val state = activeStreams[key]
         if (state == null) {
             if (!isStart || frame.sequenceNumber != 0) {
                 codec.recycle(frame)
@@ -183,7 +199,7 @@ class Multiplexer(
                 return
             }
             if (!isEnd) {
-                activeStreams[sid] = StreamState(
+                activeStreams[key] = StreamState(
                     channelId = frame.channelId,
                     expectedSeq = 1,
                     lastActivityNs = now
@@ -203,11 +219,13 @@ class Multiplexer(
             state.expectedSeq = state.expectedSeq + 1
             state.lastActivityNs = now
             if (isEnd) {
-                activeStreams.remove(sid)
+                activeStreams.remove(key)
             }
         }
 
-        if (frame.channelId == ProtocolConstants.CHANNEL_CLIP_DATA) {
+        if (frame.channelId == ProtocolConstants.CHANNEL_CLIP_DATA ||
+            frame.channelId == ProtocolConstants.CHANNEL_FILE_DROP
+        ) {
             val grant = inboundFlowFor(frame.channelId).reconcileBytes(frame.payloadLength)
             if (grant != null) {
                 val creditMsg = ControlMessage.CreditGrant(
@@ -257,8 +275,9 @@ class Multiplexer(
         reason: String,
         notifyPeer: Boolean
     ) {
-        activeStreams.remove(sid)
-        deadStreams[sid] = System.nanoTime() + TOMBSTONE_TTL_NS
+        val key = streamKey(channelId, sid)
+        activeStreams.remove(key)
+        deadStreams[key] = System.nanoTime() + TOMBSTONE_TTL_NS
         if (notifyPeer) {
             val abortFrame = Frame(
                 channelId = channelId,
@@ -271,21 +290,51 @@ class Multiplexer(
             )
             highPriorityChannel.trySend(abortFrame)
         }
-        listener.onStreamAborted(sid, reason)
+        listener.onStreamAborted(channelId, sid, reason)
     }
 
     private suspend fun runWriter() {
         var disconnectError: Throwable? = null
         try {
             val output = BufferedOutputStream(socket.getOutputStream(), 65536)
+            var preferMediaNext = false
             while (scope.isActive && !closed.get()) {
                 val frame: Frame = highPriorityChannel.tryReceive().getOrNull()
-                    ?: lowPriorityChannel.tryReceive().getOrNull()
                     ?: run {
-                        output.flush()
-                        select<Frame> {
-                            highPriorityChannel.onReceive { it }
-                            lowPriorityChannel.onReceive { it }
+                        val secondary = if (preferMediaNext) {
+                            mediaChannel.tryReceive().getOrNull()
+                                ?: lowPriorityChannel.tryReceive().getOrNull()
+                        } else {
+                            lowPriorityChannel.tryReceive().getOrNull()
+                                ?: mediaChannel.tryReceive().getOrNull()
+                        }
+                        if (secondary != null) {
+                            preferMediaNext = !preferMediaNext
+                            secondary
+                        } else {
+                            output.flush()
+                            select<Frame> {
+                                highPriorityChannel.onReceive { it }
+                                if (preferMediaNext) {
+                                    mediaChannel.onReceive {
+                                        preferMediaNext = false
+                                        it
+                                    }
+                                    lowPriorityChannel.onReceive {
+                                        preferMediaNext = true
+                                        it
+                                    }
+                                } else {
+                                    lowPriorityChannel.onReceive {
+                                        preferMediaNext = true
+                                        it
+                                    }
+                                    mediaChannel.onReceive {
+                                        preferMediaNext = false
+                                        it
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -309,6 +358,11 @@ class Multiplexer(
                 delay(MAINTENANCE_TICK_MS)
                 val now = System.nanoTime()
 
+                if (now - lastRxNs.get() >= DEAD_PEER_TIMEOUT_NS) {
+                    shutdown(IOException("Peer heartbeat timeout"))
+                    return
+                }
+
                 val deadIt = deadStreams.entries.iterator()
                 while (deadIt.hasNext()) {
                     if (now >= deadIt.next().value) {
@@ -319,11 +373,17 @@ class Multiplexer(
                 val activeIt = activeStreams.entries.iterator()
                 while (activeIt.hasNext()) {
                     val entry = activeIt.next()
-                    if (now - entry.value.lastActivityNs >= INACTIVE_STREAM_TIMEOUT_NS) {
-                        val sid = entry.key
-                        val ch = entry.value.channelId
+                    val ch = entry.value.channelId
+                    val timeoutNs = if (ch == ProtocolConstants.CHANNEL_MEDIA_STREAM) {
+                        MEDIA_INACTIVE_TIMEOUT_NS
+                    } else {
+                        INACTIVE_STREAM_TIMEOUT_NS
+                    }
+                    if (now - entry.value.lastActivityNs >= timeoutNs) {
+                        val key = entry.key
+                        val sid = key and 0xFFFF
                         activeIt.remove()
-                        deadStreams[sid] = now + TOMBSTONE_TTL_NS
+                        deadStreams[key] = now + TOMBSTONE_TTL_NS
                         highPriorityChannel.trySend(
                             Frame(
                                 channelId = ch,
@@ -335,7 +395,8 @@ class Multiplexer(
                                 payloadLength = 0
                             )
                         )
-                        listener.onStreamAborted(sid, "Stream inactive for 10s")
+                        val timeoutLabel = if (ch == ProtocolConstants.CHANNEL_MEDIA_STREAM) "60s" else "10s"
+                        listener.onStreamAborted(ch, sid, "Stream inactive for $timeoutLabel")
                     }
                 }
 
@@ -354,8 +415,12 @@ class Multiplexer(
 
     private suspend fun shutdown(error: Throwable?) {
         if (!closed.compareAndSet(false, true)) return
+        outboundFlows.values.forEach { flow ->
+            flow.grantCredits(ProtocolConstants.INITIAL_WINDOW_CREDITS, flow.cumulativeBytes())
+        }
         highPriorityChannel.close()
         lowPriorityChannel.close()
+        mediaChannel.close()
         try {
             socket.close()
         } catch (_: IOException) {
@@ -369,8 +434,12 @@ class Multiplexer(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
+        outboundFlows.values.forEach { flow ->
+            flow.grantCredits(ProtocolConstants.INITIAL_WINDOW_CREDITS, flow.cumulativeBytes())
+        }
         highPriorityChannel.close()
         lowPriorityChannel.close()
+        mediaChannel.close()
         try {
             socket.close()
         } catch (_: IOException) {
@@ -386,5 +455,7 @@ class Multiplexer(
             ProtocolConstants.STREAM_TOMBSTONE_TTL_MS * 1_000_000L
         private const val INACTIVE_STREAM_TIMEOUT_NS =
             ProtocolConstants.STREAM_INACTIVE_TIMEOUT_MS * 1_000_000L
+        private const val MEDIA_INACTIVE_TIMEOUT_NS = 60_000_000_000L
+        private const val DEAD_PEER_TIMEOUT_NS = 20_000_000_000L
     }
 }

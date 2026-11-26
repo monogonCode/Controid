@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Enviar a Android (Controid)
+Comment=Envía archivos seleccionados al móvil Android vinculado
+Exec=controid send %F
+Icon=controid
+Terminal=false
+NoDisplay=true
+MimeType=application/octet-stream;image/*;video/*;audio/*;text/*;application/pdf;application/zip;application/x-tar;application/gzip;

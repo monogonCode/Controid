@@ -13,5 +13,6 @@ interface IRemoteTetheringService {
     String readPrimaryClipboardText();
     ParcelFileDescriptor readPrimaryClipboardStream(out String[] outMeta);
     byte[] handleFileRpc(in byte[] request);
+    int grantOverlayPermission(String packageName);
     void destroy();
 }

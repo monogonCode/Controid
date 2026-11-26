@@ -16,29 +16,37 @@ class AuthManager(
     constructor(context: Context) : this(File(context.filesDir, "paired_peer_ed25519.pub"))
 
     private val secureRandom = SecureRandom()
+    private val pairedKeyLock = Any()
+    private val identityLock = Any()
+    private val localIdentitySeedFile =
+        File(pairedKeyFile.parentFile, "android_identity_ed25519.seed")
+
+    @Volatile
+    private var cachedIdentitySeed: ByteArray? = null
+
+    @Volatile
+    private var cachedIdentityPublicKey: ByteArray? = null
 
     fun generateChallenge(): ByteArray = ByteArray(32).also { secureRandom.nextBytes(it) }
 
-    fun loadPairedPublicKey(): ByteArray? {
+    fun loadPairedPublicKey(): ByteArray? = synchronized(pairedKeyLock) {
         if (!pairedKeyFile.exists()) return null
         val bytes = pairedKeyFile.readBytes()
-        return if (bytes.size == 32) bytes else null
+        if (bytes.size == 32) bytes else null
     }
 
     fun savePairedPublicKey(pubkey: ByteArray) {
         require(pubkey.size == 32) { "Ed25519 public key must be 32 bytes" }
-        pairedKeyFile.parentFile?.mkdirs()
-        pairedKeyFile.writeBytes(pubkey)
-        pairedKeyFile.setReadable(false, false)
-        pairedKeyFile.setWritable(false, false)
-        pairedKeyFile.setExecutable(false, false)
-        pairedKeyFile.setReadable(true, true)
-        pairedKeyFile.setWritable(true, true)
+        synchronized(pairedKeyLock) {
+            writeOwnerOnlyBytes(pairedKeyFile, pubkey)
+        }
     }
 
     fun clearPairedPublicKey() {
-        if (pairedKeyFile.exists()) {
-            pairedKeyFile.delete()
+        synchronized(pairedKeyLock) {
+            if (pairedKeyFile.exists()) {
+                pairedKeyFile.delete()
+            }
         }
     }
 
@@ -48,27 +56,113 @@ class AuthManager(
         return MessageDigest.isEqual(paired, pubkey)
     }
 
+    fun getOrCreateLocalIdentityPublicKey(): ByteArray {
+        cachedIdentityPublicKey?.let { return it.copyOf() }
+        synchronized(identityLock) {
+            getOrCreateLocalIdentitySeedLocked()
+            return checkNotNull(cachedIdentityPublicKey).copyOf()
+        }
+    }
+
+    fun signWithLocalIdentity(message: ByteArray): ByteArray {
+        val seed = getOrCreateLocalIdentitySeed()
+        return Rfc8032Ed25519.sign(seed, message)
+    }
+
     fun verifyChallengeResponse(
         nonce: ByteArray,
         pubkey: ByteArray,
         signature: ByteArray,
         allowTrustOnFirstUse: Boolean = false
     ): Boolean {
-        if (nonce.size != 32 || pubkey.size != 32 || signature.size != 64) {
+        if (nonce.size != 32) return false
+        return verifySignedMessage(
+            pubkey = pubkey,
+            message = nonce,
+            signature = signature,
+            allowTrustOnFirstUse = allowTrustOnFirstUse
+        )
+    }
+
+    fun verifySignedMessage(
+        pubkey: ByteArray,
+        message: ByteArray,
+        signature: ByteArray,
+        allowTrustOnFirstUse: Boolean = false
+    ): Boolean {
+        if (pubkey.size != 32 || signature.size != 64) {
             return false
         }
-        val paired = loadPairedPublicKey()
-        if (paired != null) {
-            if (!MessageDigest.isEqual(paired, pubkey)) return false
-        } else if (!allowTrustOnFirstUse) {
-            return false
+        synchronized(pairedKeyLock) {
+            val paired = if (pairedKeyFile.exists()) {
+                pairedKeyFile.readBytes().takeIf { it.size == 32 }
+            } else {
+                null
+            }
+            if (paired != null) {
+                if (!MessageDigest.isEqual(paired, pubkey)) return false
+            } else if (!allowTrustOnFirstUse) {
+                return false
+            }
+
+            val verified = verifyEd25519(pubkey, message, signature)
+            if (verified && paired == null && allowTrustOnFirstUse) {
+                writeOwnerOnlyBytes(pairedKeyFile, pubkey)
+            }
+            return verified
+        }
+    }
+
+    private fun getOrCreateLocalIdentitySeed(): ByteArray {
+        cachedIdentitySeed?.let { return it }
+        synchronized(identityLock) {
+            return getOrCreateLocalIdentitySeedLocked()
+        }
+    }
+
+    private fun getOrCreateLocalIdentitySeedLocked(): ByteArray {
+        cachedIdentitySeed?.let { return it }
+        if (localIdentitySeedFile.exists()) {
+            val existing = localIdentitySeedFile.readBytes()
+            if (existing.size == 32) {
+                enforceOwnerOnlyPermissions(localIdentitySeedFile)
+                cachedIdentitySeed = existing
+                cachedIdentityPublicKey = Rfc8032Ed25519.publicKeyFromSeed(existing)
+                return existing
+            }
         }
 
-        val verified = verifyEd25519(pubkey, nonce, signature)
-        if (verified && paired == null && allowTrustOnFirstUse) {
-            savePairedPublicKey(pubkey)
+        val fresh = ByteArray(32).also { secureRandom.nextBytes(it) }
+        writeOwnerOnlyBytes(localIdentitySeedFile, fresh)
+        cachedIdentitySeed = fresh
+        cachedIdentityPublicKey = Rfc8032Ed25519.publicKeyFromSeed(fresh)
+        return fresh
+    }
+
+    private fun writeOwnerOnlyBytes(target: File, data: ByteArray) {
+        val parent = target.absoluteFile.parentFile
+        parent?.mkdirs()
+        val temp = File.createTempFile("controid_", ".tmp", parent)
+        try {
+            enforceOwnerOnlyPermissions(temp)
+            temp.writeBytes(data)
+            if (!temp.renameTo(target)) {
+                target.writeBytes(data)
+                enforceOwnerOnlyPermissions(target)
+            }
+        } finally {
+            if (temp.exists()) {
+                temp.delete()
+            }
         }
-        return verified
+    }
+
+    private fun enforceOwnerOnlyPermissions(file: File) {
+        file.setReadable(false, false)
+        file.setWritable(false, false)
+        file.setExecutable(false, false)
+        file.setReadable(true, true)
+        file.setWritable(true, true)
     }
 
     fun verifyEd25519(pubkey: ByteArray, message: ByteArray, signature: ByteArray): Boolean {
@@ -86,13 +180,13 @@ class AuthManager(
             verifier.verify(signature)
         } catch (_: NoSuchAlgorithmException) {
             // Android API 28-32 lacks JCA Ed25519 provider; verify via RFC 8032 fallback.
-            Rfc8032Verifier.verify(pubkey, message, signature)
+            Rfc8032Ed25519.verify(pubkey, message, signature)
         } catch (_: Exception) {
             false
         }
     }
 
-    private object Rfc8032Verifier {
+    private object Rfc8032Ed25519 {
         private val P: BigInteger =
             BigInteger.ONE.shiftLeft(255).subtract(BigInteger.valueOf(19))
         private val L: BigInteger =
@@ -129,6 +223,41 @@ class AuthManager(
             ExtPoint(bx, by, BigInteger.ONE, bx.multiply(by).mod(P))
         }
 
+        fun publicKeyFromSeed(seed: ByteArray): ByteArray {
+            require(seed.size == 32) { "Ed25519 seed must be 32 bytes" }
+            val h = MessageDigest.getInstance("SHA-512").digest(seed)
+            val a = clampScalar(h)
+            return encodePoint(scalarMul(BASE_POINT, a))
+        }
+
+        fun sign(seed: ByteArray, message: ByteArray): ByteArray {
+            require(seed.size == 32) { "Ed25519 seed must be 32 bytes" }
+            val h = MessageDigest.getInstance("SHA-512").digest(seed)
+            val a = clampScalar(h)
+            val pubkey = encodePoint(scalarMul(BASE_POINT, a))
+
+            val rDigest = MessageDigest.getInstance("SHA-512").apply {
+                update(h, 32, 32)
+                update(message)
+            }.digest()
+            val r = fromLittleEndian(rDigest, 0, rDigest.size).mod(L)
+            val rBytes = encodePoint(scalarMul(BASE_POINT, r))
+
+            val kDigest = MessageDigest.getInstance("SHA-512").apply {
+                update(rBytes)
+                update(pubkey)
+                update(message)
+            }.digest()
+            val k = fromLittleEndian(kDigest, 0, kDigest.size).mod(L)
+            val s = r.add(k.multiply(a)).mod(L)
+            val sBytes = toLittleEndian(s, 32)
+
+            return ByteArray(64).also { sig ->
+                System.arraycopy(rBytes, 0, sig, 0, 32)
+                System.arraycopy(sBytes, 0, sig, 32, 32)
+            }
+        }
+
         fun verify(pubkey: ByteArray, message: ByteArray, signature: ByteArray): Boolean {
             val rBytes = signature.copyOfRange(0, 32)
             val s = fromLittleEndian(signature, 32, 32)
@@ -147,6 +276,39 @@ class AuthManager(
             val lhs = scalarMul(BASE_POINT, s)
             val rhs = addPoints(rPoint, scalarMul(aPoint, k))
             return pointsEqual(lhs, rhs)
+        }
+
+        private fun clampScalar(hash: ByteArray): BigInteger {
+            val clamped = hash.copyOfRange(0, 32)
+            clamped[0] = (clamped[0].toInt() and 0xF8).toByte()
+            clamped[31] = (clamped[31].toInt() and 0x7F).toByte()
+            clamped[31] = (clamped[31].toInt() or 0x40).toByte()
+            return fromLittleEndian(clamped, 0, 32)
+        }
+
+        private fun toLittleEndian(value: BigInteger, length: Int): ByteArray {
+            require(value.signum() >= 0) { "Negative scalar cannot be little-endian encoded" }
+            val be = value.toByteArray()
+            val out = ByteArray(length)
+            val copyLen = minOf(be.size, length)
+            for (i in 0 until copyLen) {
+                out[i] = be[be.size - 1 - i]
+            }
+            for (i in 0 until (be.size - length)) {
+                require(be[i] == 0.toByte()) { "Scalar exceeds $length bytes" }
+            }
+            return out
+        }
+
+        private fun encodePoint(point: ExtPoint): ByteArray {
+            val zInv = point.z.modInverse(P)
+            val x = point.x.multiply(zInv).mod(P)
+            val y = point.y.multiply(zInv).mod(P)
+            val encoded = toLittleEndian(y, 32)
+            if (x.testBit(0)) {
+                encoded[31] = (encoded[31].toInt() or 0x80).toByte()
+            }
+            return encoded
         }
 
         private fun fromLittleEndian(bytes: ByteArray, offset: Int, length: Int): BigInteger {

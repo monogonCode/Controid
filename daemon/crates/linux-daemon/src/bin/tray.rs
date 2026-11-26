@@ -11,9 +11,10 @@ use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum TrayCommand {
     OpenGui,
+    OpenControlHud,
     ResumeConnection,
     Disconnect,
     HotspotEnable,
@@ -22,6 +23,7 @@ enum TrayCommand {
     StreamStop,
     FilesMount,
     FilesUnmount,
+    FindPhone(bool),
     Quit,
 }
 
@@ -55,12 +57,16 @@ struct ControidTray {
     daemon_online: bool,
     state: String,
     ssid: Option<String>,
+    transport: String,
+    encrypted: bool,
     battery: Option<u8>,
     charging: bool,
     tethering: bool,
     hid_connected: bool,
     stream_active: bool,
     files_mounted: bool,
+    find_phone_active: bool,
+    phone_media: Option<(String, String, bool)>,
     last_error: Option<String>,
     warned_no_watcher: AtomicBool,
     cmd_tx: mpsc::UnboundedSender<TrayCommand>,
@@ -72,16 +78,25 @@ impl ControidTray {
             daemon_online: false,
             state: "idle".to_owned(),
             ssid: None,
+            transport: "none".to_owned(),
+            encrypted: false,
             battery: None,
             charging: false,
             tethering: false,
             hid_connected: false,
             stream_active: false,
             files_mounted: false,
+            find_phone_active: false,
+            phone_media: None,
             last_error: None,
             warned_no_watcher: AtomicBool::new(false),
             cmd_tx,
         }
+    }
+
+    fn reset_continuity_state(&mut self) {
+        self.find_phone_active = false;
+        self.phone_media = None;
     }
 
     fn apply_files_status(&mut self, val: &serde_json::Value) {
@@ -90,10 +105,40 @@ impl ControidTray {
         }
     }
 
+    fn apply_phone_media(&mut self, val: &serde_json::Value) {
+        let playing = val.get("playing").and_then(|v| v.as_bool()).unwrap_or(false);
+        let title = val
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        let artist = val
+            .get("artist")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        if !title.is_empty() || playing {
+            self.phone_media = Some((title, artist, playing));
+        } else {
+            self.phone_media = None;
+        }
+    }
+
     fn apply_status(&mut self, val: &serde_json::Value) {
         self.daemon_online = true;
         if let Some(s) = val.get("state").and_then(|v| v.as_str()) {
             self.state = s.to_owned();
+            if s != "connected" {
+                self.reset_continuity_state();
+            }
+        }
+        if let Some(tr) = val.get("transport").and_then(|v| v.as_str()) {
+            self.transport = tr.to_owned();
+        }
+        if let Some(enc) = val.get("encrypted").and_then(|v| v.as_bool()) {
+            self.encrypted = enc;
         }
         if let Some(b) = val.get("battery").and_then(|v| v.as_u64()) {
             self.battery = u8::try_from(b).ok();
@@ -117,7 +162,19 @@ impl ControidTray {
                     self.state = s.to_owned();
                     if s == "connected" {
                         self.last_error = None;
+                    } else {
+                        self.reset_continuity_state();
                     }
+                }
+                if let Some(tr) = ev.data.get("transport").and_then(|v| v.as_str()) {
+                    self.transport = tr.to_owned();
+                } else if self.state != "connected" {
+                    self.transport = "none".to_owned();
+                }
+                if let Some(enc) = ev.data.get("encrypted").and_then(|v| v.as_bool()) {
+                    self.encrypted = enc;
+                } else if self.state != "connected" {
+                    self.encrypted = false;
                 }
                 if let Some(ssid) = ev.data.get("ssid").and_then(|v| v.as_str())
                     && !ssid.is_empty()
@@ -145,6 +202,14 @@ impl ControidTray {
             }
             "files.state" => {
                 self.apply_files_status(&ev.data);
+            }
+            "device.find_phone_state" => {
+                if let Some(active) = ev.data.get("active").and_then(|v| v.as_bool()) {
+                    self.find_phone_active = active;
+                }
+            }
+            "phone.media_changed" => {
+                self.apply_phone_media(&ev.data);
             }
             "device.status" => {
                 self.apply_status(&ev.data);
@@ -203,7 +268,18 @@ impl ksni::Tray for ControidTray {
 
     fn tool_tip(&self) -> ksni::ToolTip {
         let mut lines = vec![self.status_summary()];
-        if let Some(ssid) = &self.ssid {
+        if self.daemon_online && self.state == "connected" {
+            let tr = if self.transport.is_empty() || self.transport == "none" {
+                "link"
+            } else {
+                self.transport.as_str()
+            };
+            let enc = if self.encrypted { "E2E" } else { "Plaintext" };
+            lines.push(format!("Link: {tr} • {enc}"));
+        }
+        if let Some(ssid) = &self.ssid
+            && !ssid.is_empty()
+        {
             lines.push(format!("Hotspot SSID: {ssid}"));
         }
         lines.push(format!(
@@ -212,6 +288,18 @@ impl ksni::Tray for ControidTray {
             if self.hid_connected { "on" } else { "off" },
             if self.stream_active { "on" } else { "off" }
         ));
+        if self.find_phone_active {
+            lines.push("Find Phone: ringing".to_owned());
+        }
+        if let Some((title, artist, playing)) = &self.phone_media {
+            let icon = if *playing { "▶" } else { "⏸" };
+            let track = if title.is_empty() { "Playing" } else { title.as_str() };
+            if artist.is_empty() {
+                lines.push(format!("Phone Media: {icon} {track}"));
+            } else {
+                lines.push(format!("Phone Media: {icon} {track} — {artist}"));
+            }
+        }
         if let Some(err) = &self.last_error {
             lines.push(format!("Last error: {err}"));
         }
@@ -271,6 +359,15 @@ impl ksni::Tray for ControidTray {
                 icon_name: "preferences-system".into(),
                 activate: Box::new(|this: &mut Self| {
                     let _ = this.cmd_tx.send(TrayCommand::OpenGui);
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Universal Control (PC → Phone)".into(),
+                icon_name: "input-mouse".into(),
+                activate: Box::new(|this: &mut Self| {
+                    let _ = this.cmd_tx.send(TrayCommand::OpenControlHud);
                 }),
                 ..Default::default()
             }
@@ -345,6 +442,20 @@ impl ksni::Tray for ControidTray {
                         TrayCommand::FilesMount
                     };
                     let _ = this.cmd_tx.send(cmd);
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: if self.find_phone_active {
+                    "Stop Find Phone".into()
+                } else {
+                    "Find Phone (Ring)".into()
+                },
+                enabled: self.daemon_online && self.state == "connected",
+                activate: Box::new(|this: &mut Self| {
+                    let target = !this.find_phone_active;
+                    let _ = this.cmd_tx.send(TrayCommand::FindPhone(target));
                 }),
                 ..Default::default()
             }
@@ -436,6 +547,13 @@ async fn run_telemetry_loop(handle: ksni::Handle<ControidTray>) {
                 .update(|tray| tray.apply_files_status(&files_val))
                 .await;
         }
+        if let Ok(Some(media_val)) =
+            ipc_call("phone.media_status", json!({}), Duration::from_secs(3)).await
+        {
+            handle
+                .update(|tray| tray.apply_phone_media(&media_val))
+                .await;
+        }
 
         let stream = match UnixStream::connect(&sock_path).await {
             Ok(s) => s,
@@ -446,6 +564,9 @@ async fn run_telemetry_loop(handle: ksni::Handle<ControidTray>) {
                         tray.daemon_online = false;
                         tray.files_mounted = false;
                         tray.state = "idle".to_owned();
+                        tray.transport = "none".to_owned();
+                        tray.encrypted = false;
+                        tray.reset_continuity_state();
                     })
                     .await;
                 tokio::time::sleep(Duration::from_secs(3)).await;
@@ -515,24 +636,41 @@ async fn run_telemetry_loop(handle: ksni::Handle<ControidTray>) {
         handle
             .update(|tray| {
                 tray.daemon_online = false;
+                tray.transport = "none".to_owned();
+                tray.encrypted = false;
+                tray.reset_continuity_state();
             })
             .await;
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
 
-fn spawn_gui_process() -> Result<()> {
+fn gui_launch_args(cmd: &TrayCommand) -> Option<&'static [&'static str]> {
+    match cmd {
+        TrayCommand::OpenGui => Some(&[]),
+        TrayCommand::OpenControlHud => Some(&["--control", "--toggle"]),
+        _ => None,
+    }
+}
+
+fn spawn_gui_process_with_args(args: &[&str]) -> Result<()> {
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
         candidates.push(dir.join("controid-gui"));
     }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        candidates.push(std::path::Path::new(&home).join(".local/bin/controid-gui"));
+    }
     candidates.push(std::path::PathBuf::from("controid-gui"));
 
     let mut last_err = None;
     for bin in candidates {
         match std::process::Command::new(&bin)
+            .args(args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -552,8 +690,8 @@ fn spawn_gui_process() -> Result<()> {
 }
 
 async fn handle_command(cmd: TrayCommand, handle: ksni::Handle<ControidTray>) {
-    if matches!(cmd, TrayCommand::OpenGui) {
-        if let Err(err) = spawn_gui_process() {
+    if let Some(args) = gui_launch_args(&cmd) {
+        if let Err(err) = spawn_gui_process_with_args(args) {
             warn!(error = %err, "failed to launch Controid GUI");
             let err_str = err.to_string();
             handle
@@ -566,7 +704,7 @@ async fn handle_command(cmd: TrayCommand, handle: ksni::Handle<ControidTray>) {
     }
 
     let (method, params, timeout) = match cmd {
-        TrayCommand::OpenGui | TrayCommand::Quit => return,
+        TrayCommand::OpenGui | TrayCommand::OpenControlHud | TrayCommand::Quit => return,
         TrayCommand::ResumeConnection => ("connection.resume", json!({}), Duration::from_secs(30)),
         TrayCommand::Disconnect => ("connection.disconnect", json!({}), Duration::from_secs(15)),
         TrayCommand::HotspotEnable => ("hotspot.enable", json!({}), Duration::from_secs(30)),
@@ -585,6 +723,11 @@ async fn handle_command(cmd: TrayCommand, handle: ksni::Handle<ControidTray>) {
         TrayCommand::StreamStop => ("stream.stop", json!({}), Duration::from_secs(10)),
         TrayCommand::FilesMount => ("files.mount", json!({}), Duration::from_secs(15)),
         TrayCommand::FilesUnmount => ("files.unmount", json!({}), Duration::from_secs(15)),
+        TrayCommand::FindPhone(active) => (
+            "device.find_phone",
+            json!({ "active": active, "duration_secs": 15 }),
+            Duration::from_secs(10),
+        ),
     };
 
     match ipc_call(method, params, timeout).await {
@@ -601,10 +744,13 @@ async fn handle_command(cmd: TrayCommand, handle: ksni::Handle<ControidTray>) {
             handle
                 .update(|tray| {
                     tray.last_error = None;
-                    if let Some(val) = &res
-                        && val.get("mounted").is_some()
-                    {
-                        tray.apply_files_status(val);
+                    if let Some(val) = &res {
+                        if val.get("mounted").is_some() {
+                            tray.apply_files_status(val);
+                        }
+                        if let Some(active) = val.get("active").and_then(|v| v.as_bool()) {
+                            tray.find_phone_active = active;
+                        }
                     }
                 })
                 .await;
@@ -696,5 +842,111 @@ mod tests {
         });
         assert_eq!(tray.status(), ksni::Status::NeedsAttention);
         assert!(tray.tool_tip().description.contains("0x82"));
+    }
+
+    #[test]
+    fn tray_tracks_transport_encryption_media_and_find_phone_state() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut tray = ControidTray::new(tx);
+
+        tray.apply_event(&TrayIpcEvent {
+            event: "link.state_changed".to_owned(),
+            data: json!({
+                "state": "connected",
+                "ssid": "",
+                "transport": "lan",
+                "peer_ip": "192.168.1.45",
+                "encrypted": true,
+            }),
+        });
+        let tip = tray.tool_tip().description;
+        assert!(tip.contains("Link: lan • E2E"), "tooltip was: {tip}");
+        assert!(!tip.contains("Hotspot SSID:"));
+
+        tray.apply_event(&TrayIpcEvent {
+            event: "phone.media_changed".to_owned(),
+            data: json!({
+                "playing": true,
+                "title": "Track",
+                "artist": "Artist",
+                "album": "Album",
+                "app": "Spotify",
+                "volume_pct": 65,
+                "muted": false,
+            }),
+        });
+        assert!(
+            tray.tool_tip()
+                .description
+                .contains("Phone Media: ▶ Track — Artist")
+        );
+
+        assert!(!tray.find_phone_active);
+        let menu_labels = |items: Vec<ksni::MenuItem<ControidTray>>| -> Vec<String> {
+            items
+                .into_iter()
+                .filter_map(|item| match item {
+                    ksni::MenuItem::Standard(std_item) => Some(std_item.label),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert!(menu_labels(tray.menu()).iter().any(|l| l == "Find Phone (Ring)"));
+
+        tray.apply_event(&TrayIpcEvent {
+            event: "device.find_phone_state".to_owned(),
+            data: json!({ "active": true }),
+        });
+        assert!(tray.find_phone_active);
+        assert!(tray.tool_tip().description.contains("Find Phone: ringing"));
+        assert!(menu_labels(tray.menu()).iter().any(|l| l == "Stop Find Phone"));
+
+        tray.apply_event(&TrayIpcEvent {
+            event: "link.state_changed".to_owned(),
+            data: json!({
+                "state": "idle",
+                "transport": "none",
+                "encrypted": false,
+            }),
+        });
+        assert!(!tray.find_phone_active);
+        assert!(tray.phone_media.is_none());
+        assert!(!tray.encrypted);
+        assert_eq!(tray.transport, "none");
+    }
+
+    #[test]
+    fn tray_menu_includes_universal_control_hud_entry_and_args() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut tray = ControidTray::new(tx);
+
+        let items = tray.menu();
+        let standard_items: Vec<_> = items
+            .into_iter()
+            .filter_map(|item| match item {
+                ksni::MenuItem::Standard(std_item) => Some(std_item),
+                _ => None,
+            })
+            .collect();
+
+        let open_idx = standard_items
+            .iter()
+            .position(|item| item.label == "Open Control Center")
+            .expect("Open Control Center item");
+        let control_item = standard_items
+            .into_iter()
+            .nth(open_idx + 1)
+            .expect("Universal Control item right below Open Control Center");
+        assert_eq!(control_item.label, "Universal Control (PC → Phone)");
+        assert_eq!(control_item.icon_name, "input-mouse");
+        (control_item.activate)(&mut tray);
+        assert_eq!(rx.try_recv().unwrap(), TrayCommand::OpenControlHud);
+
+        assert_eq!(
+            gui_launch_args(&TrayCommand::OpenControlHud),
+            Some(&["--control", "--toggle"][..])
+        );
+        assert_eq!(gui_launch_args(&TrayCommand::OpenGui), Some(&[][..]));
+        assert_eq!(gui_launch_args(&TrayCommand::Quit), None);
     }
 }

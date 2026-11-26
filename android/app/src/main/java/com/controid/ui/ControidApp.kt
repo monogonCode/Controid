@@ -7,7 +7,9 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
 import android.content.res.Configuration
+import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -42,6 +44,7 @@ import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
@@ -64,6 +67,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import com.controid.clipboard.ClipboardEntry
 import com.controid.clipboard.ControidTileService
 import com.controid.protocol.LinkStatus
@@ -91,6 +97,22 @@ fun ControidApp() {
     LaunchedEffect(Unit) {
         if (!snapshot.serviceRunning) {
             ensureServiceStarted(context)
+        }
+    }
+
+    DisposableEffect(context) {
+        val owner = context.findActivity() as? LifecycleOwner
+        if (owner == null) {
+            onDispose {}
+        } else {
+            val observer = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_RESUME) {
+                    EcosystemStateHub.refreshNotificationAccess()
+                    EcosystemStateHub.refreshOverlayPermission()
+                }
+            }
+            owner.lifecycle.addObserver(observer)
+            onDispose { owner.lifecycle.removeObserver(observer) }
         }
     }
 
@@ -286,6 +308,47 @@ private fun ActiveTabContent(
             },
             onClearPairing = {
                 EcosystemStateHub.clearPairing()
+            },
+            onDiscoverAndConnectPc = {
+                if (!snapshot.serviceRunning) ensureServiceStarted(context)
+                EcosystemStateHub.discoverAndConnectPc()
+            },
+            onOpenNotificationSettings = {
+                openNotificationListenerSettings(context)
+            },
+            onOpenOverlayPermissionSettings = {
+                openOverlayPermissionSettings(context)
+            },
+            onSendHandoffUrl = { url ->
+                if (!snapshot.serviceRunning) ensureServiceStarted(context)
+                EcosystemStateHub.sendHandoffUrl(url)
+            },
+            onStopFindPhone = {
+                EcosystemStateHub.stopFindPhone()
+            },
+            onSendFileUris = { uris ->
+                if (uris.isNotEmpty()) {
+                    if (snapshot.serviceRunning) {
+                        EcosystemStateHub.sendFileUris(uris)
+                    } else {
+                        val clip = ClipData.newRawUri("ControidFiles", uris.first()).apply {
+                            for (i in 1 until uris.size) {
+                                addItem(ClipData.Item(uris[i]))
+                            }
+                        }
+                        val intent = Intent(context, EcosystemForegroundService::class.java).apply {
+                            action = EcosystemForegroundService.ACTION_SEND_FILE_URIS
+                            putParcelableArrayListExtra(
+                                EcosystemForegroundService.EXTRA_FILE_URIS,
+                                ArrayList(uris)
+                            )
+                            clipData = clip
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        runCatching { ContextCompat.startForegroundService(context, intent) }
+                            .onFailure { runCatching { context.startService(intent) } }
+                    }
+                }
             }
         )
 
@@ -519,6 +582,9 @@ private fun EcosystemSnapshot.toUiState(
     tcpConnected = tcpConnected,
     tcpAuthenticated = tcpAuthenticated,
     peerAddress = peerAddress,
+    localLanIp = localLanIp,
+    wifiConnected = wifiConnected,
+    discoveredPcs = discoveredPcs,
     pairedFingerprint = pairedKeyFingerprint,
     isPaired = !pairedKeyFingerprint.isNullOrBlank(),
     streamActive = isStreaming,
@@ -531,6 +597,10 @@ private fun EcosystemSnapshot.toUiState(
     fallbackInputActive = hidFallbackActive,
     clipboardBackgroundGranted = clipboardBackgroundGranted,
     clipboardEntries = clipboardEntries,
+    notificationAccessEnabled = notificationAccessEnabled,
+    findPhoneActive = findPhoneActive,
+    fileTransferStatus = fileTransferStatus,
+    overlayPermissionGranted = overlayPermissionGranted,
     statusDetail = lastError
 )
 
@@ -555,6 +625,41 @@ private fun ensureServiceStarted(context: Context, action: String? = null) {
     }
     runCatching { ContextCompat.startForegroundService(context, intent) }
         .onFailure { runCatching { context.startService(intent) } }
+}
+
+private fun openNotificationListenerSettings(context: Context) {
+    val intent = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    runCatching { context.startActivity(intent) }
+        .onFailure {
+            val fallback = Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.fromParts("package", context.packageName, null)
+            ).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            runCatching { context.startActivity(fallback) }
+        }
+}
+
+private fun openOverlayPermissionSettings(context: Context) {
+    val intent = Intent(
+        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+        Uri.parse("package:${context.packageName}")
+    ).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    runCatching { context.startActivity(intent) }
+        .onFailure {
+            val fallback = Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.fromParts("package", context.packageName, null)
+            ).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            runCatching { context.startActivity(fallback) }
+        }
 }
 
 private tailrec fun Context.findActivity(): Activity? = when (this) {

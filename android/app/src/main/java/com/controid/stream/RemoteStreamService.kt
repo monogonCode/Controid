@@ -9,6 +9,7 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.os.Build
+import android.os.Bundle
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import android.os.Process
@@ -38,6 +39,7 @@ class RemoteStreamService : IRemoteStreamService.Stub() {
     private val lifecycleLock = Any()
     private val inputInjectorLock = Any()
     private val touchLock = Any()
+    private val pointerLock = Any()
     private val keyLock = Any()
     private val streaming = AtomicBoolean(false)
     private val lastHeartbeatNs = AtomicLong(0L)
@@ -52,6 +54,9 @@ class RemoteStreamService : IRemoteStreamService.Stub() {
 
     @Volatile
     private var touchDownTimeMs: Long = 0L
+
+    @Volatile
+    private var mouseDownTimeMs: Long = 0L
 
     private var activeSession: StreamSession? = null
     private var watchdogExecutor: ScheduledExecutorService? = null
@@ -141,6 +146,16 @@ class RemoteStreamService : IRemoteStreamService.Stub() {
 
     override fun notifyHeartbeat() {
         lastHeartbeatNs.set(System.nanoTime())
+    }
+
+    override fun requestKeyFrame() {
+        val session = synchronized(stateLock) { activeSession } ?: return
+        if (!streaming.get()) return
+        session.resendConfigOnNextKeyframe.set(true)
+        val params = Bundle().apply {
+            putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+        }
+        runCatching { session.encoder.setParameters(params) }
     }
 
     override fun stopStream() {
@@ -284,6 +299,129 @@ class RemoteStreamService : IRemoteStreamService.Stub() {
         val py = ny * metrics.height.toFloat()
         val eventTime = SystemClock.uptimeMillis()
 
+        injectMouseEvent(
+            downTime = eventTime,
+            eventTime = eventTime,
+            action = MotionEvent.ACTION_SCROLL,
+            buttonState = 0,
+            xPx = px,
+            yPx = py,
+            pressure = 0f,
+            hScroll = if (hScroll.isFinite()) hScroll else 0f,
+            vScroll = if (vScroll.isFinite()) vScroll else 0f
+        )
+    }
+
+    override fun injectPointer(
+        action: Int,
+        buttons: Int,
+        xNorm: Float,
+        yNorm: Float,
+        vScroll: Int
+    ) {
+        val metrics = queryDisplayMetrics()
+        val nx = if (xNorm.isFinite()) xNorm.coerceIn(0f, 1f) else 0f
+        val ny = if (yNorm.isFinite()) yNorm.coerceIn(0f, 1f) else 0f
+        val px = nx * metrics.width.toFloat()
+        val py = ny * metrics.height.toFloat()
+        val eventTime = SystemClock.uptimeMillis()
+        val mappedButtons = mapMouseButtons(buttons)
+
+        synchronized(pointerLock) {
+            when (action) {
+                POINTER_ACTION_HOVER_MOVE -> {
+                    if (mappedButtons == 0) {
+                        injectMouseEvent(
+                            downTime = eventTime,
+                            eventTime = eventTime,
+                            action = MotionEvent.ACTION_HOVER_MOVE,
+                            buttonState = 0,
+                            xPx = px,
+                            yPx = py,
+                            pressure = 0f
+                        )
+                    } else {
+                        val downTime = if (mouseDownTimeMs > 0L) mouseDownTimeMs else eventTime
+                        injectMouseEvent(
+                            downTime = downTime,
+                            eventTime = eventTime,
+                            action = MotionEvent.ACTION_MOVE,
+                            buttonState = mappedButtons,
+                            xPx = px,
+                            yPx = py,
+                            pressure = 1f
+                        )
+                    }
+                }
+
+                POINTER_ACTION_BUTTON_DOWN -> {
+                    mouseDownTimeMs = eventTime
+                    val downButtons = if (mappedButtons != 0) mappedButtons else MotionEvent.BUTTON_PRIMARY
+                    injectMouseEvent(
+                        downTime = eventTime,
+                        eventTime = eventTime,
+                        action = MotionEvent.ACTION_DOWN,
+                        buttonState = downButtons,
+                        xPx = px,
+                        yPx = py,
+                        pressure = 1f
+                    )
+                }
+
+                POINTER_ACTION_BUTTON_UP -> {
+                    val downTime = if (mouseDownTimeMs > 0L) mouseDownTimeMs else eventTime
+                    injectMouseEvent(
+                        downTime = downTime,
+                        eventTime = eventTime,
+                        action = MotionEvent.ACTION_UP,
+                        buttonState = mappedButtons,
+                        xPx = px,
+                        yPx = py,
+                        pressure = 0f
+                    )
+                    mouseDownTimeMs = 0L
+                }
+
+                POINTER_ACTION_SCROLL -> {
+                    val scrollDelta = vScroll.coerceIn(-127, 127).toFloat()
+                    injectMouseEvent(
+                        downTime = eventTime,
+                        eventTime = eventTime,
+                        action = MotionEvent.ACTION_SCROLL,
+                        buttonState = mappedButtons,
+                        xPx = px,
+                        yPx = py,
+                        pressure = 0f,
+                        vScroll = scrollDelta
+                    )
+                }
+
+                else -> Unit
+            }
+        }
+    }
+
+    private fun mapMouseButtons(buttons: Int): Int {
+        var mask = 0
+        if ((buttons and 0x01) != 0) mask = mask or MotionEvent.BUTTON_PRIMARY
+        if ((buttons and 0x02) != 0) mask = mask or MotionEvent.BUTTON_SECONDARY
+        if ((buttons and 0x04) != 0) mask = mask or MotionEvent.BUTTON_TERTIARY
+        if ((buttons and 0x08) != 0) mask = mask or MotionEvent.BUTTON_BACK
+        if ((buttons and 0x10) != 0) mask = mask or MotionEvent.BUTTON_FORWARD
+        return mask
+    }
+
+    private fun injectMouseEvent(
+        downTime: Long,
+        eventTime: Long,
+        action: Int,
+        buttonState: Int,
+        xPx: Float,
+        yPx: Float,
+        pressure: Float,
+        hScroll: Float = 0f,
+        vScroll: Float = 0f
+    ) {
         val pointerProperties = arrayOf(
             MotionEvent.PointerProperties().apply {
                 id = 0
@@ -292,22 +430,28 @@ class RemoteStreamService : IRemoteStreamService.Stub() {
         )
         val pointerCoords = arrayOf(
             MotionEvent.PointerCoords().apply {
-                x = px
-                y = py
-                setAxisValue(MotionEvent.AXIS_HSCROLL, if (hScroll.isFinite()) hScroll else 0f)
-                setAxisValue(MotionEvent.AXIS_VSCROLL, if (vScroll.isFinite()) vScroll else 0f)
+                x = xPx
+                y = yPx
+                this.pressure = pressure
+                size = if (pressure > 0f) 1f else 0f
+                if (hScroll != 0f) {
+                    setAxisValue(MotionEvent.AXIS_HSCROLL, hScroll)
+                }
+                if (vScroll != 0f) {
+                    setAxisValue(MotionEvent.AXIS_VSCROLL, vScroll)
+                }
             }
         )
 
         val event = MotionEvent.obtain(
+            downTime,
             eventTime,
-            eventTime,
-            MotionEvent.ACTION_SCROLL,
+            action,
             1,
             pointerProperties,
             pointerCoords,
             0,
-            0,
+            buttonState,
             1f,
             1f,
             0,
@@ -451,6 +595,7 @@ class RemoteStreamService : IRemoteStreamService.Stub() {
         val encoder = session.encoder
         val bufferInfo = MediaCodec.BufferInfo()
         var scratch = ByteArray(65_536)
+        var writeScratch = ByteArray(65_536)
 
         try {
             ParcelFileDescriptor.AutoCloseOutputStream(session.outputPipe).use { outStream ->
@@ -469,10 +614,52 @@ class RemoteStreamService : IRemoteStreamService.Stub() {
                             }
                             outBuf.get(scratch, 0, bufferInfo.size)
 
-                            if (!hasAnnexBStartCode(scratch, bufferInfo.size)) {
-                                outStream.write(ANNEX_B_START_CODE)
+                            val needsStartCode = !hasAnnexBStartCode(scratch, bufferInfo.size)
+                            val isConfig =
+                                (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                            val isKeyFrame =
+                                (bufferInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+
+                            if (isConfig) {
+                                val startCodeLen = if (needsStartCode) ANNEX_B_START_CODE.size else 0
+                                val config = ByteArray(startCodeLen + bufferInfo.size)
+                                if (needsStartCode) {
+                                    System.arraycopy(ANNEX_B_START_CODE, 0, config, 0, startCodeLen)
+                                }
+                                System.arraycopy(scratch, 0, config, startCodeLen, bufferInfo.size)
+                                session.cachedCodecConfig = config
                             }
-                            outStream.write(scratch, 0, bufferInfo.size)
+
+                            val configPrefix = if (!isConfig &&
+                                isKeyFrame &&
+                                session.resendConfigOnNextKeyframe.compareAndSet(true, false)
+                            ) {
+                                session.cachedCodecConfig
+                            } else {
+                                null
+                            }
+
+                            if (configPrefix == null && !needsStartCode) {
+                                outStream.write(scratch, 0, bufferInfo.size)
+                            } else {
+                                val configLen = configPrefix?.size ?: 0
+                                val startCodeLen = if (needsStartCode) ANNEX_B_START_CODE.size else 0
+                                val totalLen = configLen + startCodeLen + bufferInfo.size
+                                if (writeScratch.size < totalLen) {
+                                    writeScratch = ByteArray(totalLen)
+                                }
+                                var pos = 0
+                                if (configPrefix != null) {
+                                    System.arraycopy(configPrefix, 0, writeScratch, pos, configLen)
+                                    pos += configLen
+                                }
+                                if (needsStartCode) {
+                                    System.arraycopy(ANNEX_B_START_CODE, 0, writeScratch, pos, startCodeLen)
+                                    pos += startCodeLen
+                                }
+                                System.arraycopy(scratch, 0, writeScratch, pos, bufferInfo.size)
+                                outStream.write(writeScratch, 0, totalLen)
+                            }
                             outStream.flush()
                         }
                     } finally {
@@ -888,6 +1075,11 @@ class RemoteStreamService : IRemoteStreamService.Stub() {
     ) {
         @Volatile
         var drainThread: Thread? = null
+
+        @Volatile
+        var cachedCodecConfig: ByteArray? = null
+
+        val resendConfigOnNextKeyframe = AtomicBoolean(false)
         private val codecReleased = AtomicBoolean(false)
         private val displayReleased = AtomicBoolean(false)
 
@@ -915,6 +1107,11 @@ class RemoteStreamService : IRemoteStreamService.Stub() {
         private const val ERR_INVALID_ARGS = 1
         private const val ERR_ENCODER_INIT = 2
         private const val ERR_ENCODER_RUNTIME = 3
+
+        private const val POINTER_ACTION_HOVER_MOVE = 0
+        private const val POINTER_ACTION_BUTTON_DOWN = 1
+        private const val POINTER_ACTION_BUTTON_UP = 2
+        private const val POINTER_ACTION_SCROLL = 3
 
         private const val VIRTUAL_DISPLAY_FLAG_PUBLIC = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC
         private const val VIRTUAL_DISPLAY_FLAG_SECURE = DisplayManager.VIRTUAL_DISPLAY_FLAG_SECURE

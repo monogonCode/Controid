@@ -12,10 +12,12 @@ interface IRemoteStreamService {
         IRemoteStreamCallback callback
     );
     void notifyHeartbeat();
+    void requestKeyFrame();
     void stopStream();
     void destroy();
     void injectTouch(int action, int pointerId, int buttons, float xNorm, float yNorm);
     void injectScroll(float xNorm, float yNorm, float hScroll, float vScroll);
     void injectKey(int action, int keyCode, int metaState, int repeat);
     void injectText(String text);
+    void injectPointer(int action, int buttons, float xNorm, float yNorm, int vScroll);
 }

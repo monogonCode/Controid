@@ -383,6 +383,113 @@ pub(crate) fn parse_bustype_hex(raw: &str) -> Option<u16> {
     u16::from_str_radix(trimmed, 16).ok()
 }
 
+/// Parses Linux sysfs `capabilities/rel` bitmask words and returns `true` iff both `REL_X` and `REL_Y` are set.
+pub fn parse_rel_has_xy(raw: &str) -> bool {
+    const REL_XY_MASK: u64 = (1u64 << uapi::REL_X) | (1u64 << uapi::REL_Y);
+    let Some(low_word) = raw.split_whitespace().last() else {
+        return false;
+    };
+    let trimmed = low_word.trim_start_matches("0x").trim_start_matches("0X");
+    let Ok(bits) = u64::from_str_radix(trimmed, 16) else {
+        return false;
+    };
+    (bits & REL_XY_MASK) == REL_XY_MASK
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InputDeviceDescriptor {
+    pub is_event_device: bool,
+    pub is_bluetooth: bool,
+    pub has_hid_backing: bool,
+    pub id_input_mouse: bool,
+    pub id_input_keyboard: bool,
+    pub has_rel_xy: bool,
+    pub names: Vec<String>,
+    pub macs_norm: Vec<String>,
+}
+
+impl InputDeviceDescriptor {
+    /// Collects Bluetooth, HID backing, capability, name, and MAC metadata across `dev` and its ancestors.
+    pub fn from_udev(dev: &udev::Device) -> Self {
+        let mut desc = Self {
+            is_event_device: is_input_event_device(dev),
+            ..Self::default()
+        };
+
+        let mut cur = Some(dev.clone());
+        for _ in 0..MAX_ANCESTOR_DEPTH {
+            let Some(node) = cur else {
+                break;
+            };
+
+            if node_is_bluetooth(&node) {
+                desc.is_bluetooth = true;
+            }
+            if node_has_hid_backing(&node) {
+                desc.has_hid_backing = true;
+            }
+            if node_prop_eq(&node, "ID_INPUT_MOUSE", "1") {
+                desc.id_input_mouse = true;
+            }
+            if node_prop_eq(&node, "ID_INPUT_KEYBOARD", "1") {
+                desc.id_input_keyboard = true;
+            }
+            if node
+                .attribute_value("capabilities/rel")
+                .and_then(|v| v.to_str())
+                .is_some_and(parse_rel_has_xy)
+            {
+                desc.has_rel_xy = true;
+            }
+
+            for name in [
+                node.attribute_value("name").and_then(|v| v.to_str()),
+                node.property_value("NAME").and_then(|v| v.to_str()),
+                node.property_value("HID_NAME").and_then(|v| v.to_str()),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let trimmed = name.trim();
+                if !trimmed.is_empty() && !desc.names.iter().any(|existing| existing == trimmed) {
+                    desc.names.push(trimmed.to_owned());
+                }
+            }
+
+            for raw_mac in [
+                node.attribute_value("uniq").and_then(|v| v.to_str()),
+                node.attribute_value("address").and_then(|v| v.to_str()),
+                node.property_value("UNIQ").and_then(|v| v.to_str()),
+                node.property_value("HID_UNIQ").and_then(|v| v.to_str()),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let norm = normalize_mac(raw_mac);
+                if !norm.is_empty() && !desc.macs_norm.iter().any(|existing| existing == &norm) {
+                    desc.macs_norm.push(norm);
+                }
+            }
+
+            cur = node.parent();
+        }
+
+        desc
+    }
+}
+
+fn node_prop_eq(node: &udev::Device, key: &str, expected: &str) -> bool {
+    node.property_value(key)
+        .and_then(|v| v.to_str())
+        .is_some_and(|v| v.eq_ignore_ascii_case(expected))
+}
+
+fn node_has_non_empty_prop(node: &udev::Device, key: &str) -> bool {
+    node.property_value(key)
+        .and_then(|v| v.to_str())
+        .is_some_and(|v| !v.trim().is_empty())
+}
+
 fn is_input_event_device(dev: &udev::Device) -> bool {
     if dev.sysname().to_string_lossy().starts_with("event") {
         return true;
@@ -392,87 +499,89 @@ fn is_input_event_device(dev: &udev::Device) -> bool {
         .is_some_and(|name| name.to_string_lossy().starts_with("event"))
 }
 
-fn is_bluetooth_device(dev: &udev::Device) -> bool {
-    let mut cur = Some(dev.clone());
-    for _ in 0..MAX_ANCESTOR_DEPTH {
-        let Some(node) = cur else {
-            break;
-        };
-
-        if node
-            .property_value("ID_BUS")
-            .and_then(|v| v.to_str())
-            .is_some_and(|v| v.eq_ignore_ascii_case("bluetooth"))
-        {
-            return true;
-        }
-        if node
+fn node_is_bluetooth(node: &udev::Device) -> bool {
+    node_prop_eq(node, "ID_BUS", "bluetooth")
+        || node
+            .subsystem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("bluetooth"))
+        || node
             .attribute_value("id/bustype")
             .and_then(|v| v.to_str())
             .and_then(parse_bustype_hex)
             == Some(uapi::BUS_BLUETOOTH)
-        {
-            return true;
-        }
-        if node
+        || node
             .property_value("MODALIAS")
             .and_then(|v| v.to_str())
             .is_some_and(|m| m.starts_with("input:b0005"))
-        {
-            return true;
-        }
-        if node
+        || node
             .property_value("HID_ID")
             .and_then(|v| v.to_str())
             .is_some_and(|h| h.starts_with("0005:"))
-        {
-            return true;
-        }
-        if node
+        || node
             .property_value("PRODUCT")
             .and_then(|v| v.to_str())
             .is_some_and(|p| p.starts_with("5/"))
-        {
-            return true;
-        }
-
-        cur = node.parent();
-    }
-    false
 }
 
-fn matches_bt_mac(dev: &udev::Device, target_mac_norm: &str) -> bool {
-    let mut cur = Some(dev.clone());
-    for _ in 0..MAX_ANCESTOR_DEPTH {
-        let Some(node) = cur else {
-            break;
-        };
+fn node_has_hid_backing(node: &udev::Device) -> bool {
+    node.subsystem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("hid"))
+        || node_has_non_empty_prop(node, "HID_ID")
+        || node_has_non_empty_prop(node, "HID_NAME")
+}
 
-        for attr in ["uniq", "address"] {
-            if let Some(val) = node.attribute_value(attr).and_then(|v| v.to_str())
-                && normalize_mac(val) == target_mac_norm
-            {
-                return true;
-            }
-        }
-        for prop in ["UNIQ", "HID_UNIQ"] {
-            if let Some(val) = node.property_value(prop).and_then(|v| v.to_str())
-                && normalize_mac(val) == target_mac_norm
-            {
-                return true;
-            }
-        }
+fn is_audio_media_name(lower: &str) -> bool {
+    lower.contains("headset")
+        || lower.contains("handsfree")
+        || lower.contains("hands-free")
+        || lower.contains("headphone")
+        || lower.contains("audio")
+        || lower.contains("a2dp")
+        || lower.contains("hfp")
+        || lower.contains("hsp")
+}
 
-        cur = node.parent();
+/// Evaluates whether `desc` represents an interactive Bluetooth HID pointer/keyboard device.
+pub fn matches_bt_hid_descriptor(
+    desc: &InputDeviceDescriptor,
+    target_mac_norm: Option<&str>,
+) -> bool {
+    if !desc.is_event_device || !desc.is_bluetooth {
+        return false;
     }
-    false
+
+    let has_pointer = desc.id_input_mouse || desc.has_rel_xy;
+
+    if desc.names.iter().any(|name| {
+        let lower = name.to_ascii_lowercase();
+        lower.contains("avrcp") || (!has_pointer && is_audio_media_name(&lower))
+    }) {
+        return false;
+    }
+
+    if !desc.has_hid_backing && !has_pointer {
+        return false;
+    }
+
+    if !has_pointer && !desc.id_input_keyboard {
+        return false;
+    }
+
+    target_mac_norm.is_none_or(|target| {
+        let norm_target = normalize_mac(target);
+        !norm_target.is_empty()
+            && desc
+                .macs_norm
+                .iter()
+                .any(|mac| normalize_mac(mac) == norm_target)
+    })
 }
 
 fn matches_bt_hid(dev: &udev::Device, target_mac_norm: Option<&str>) -> bool {
-    if !is_input_event_device(dev) || !is_bluetooth_device(dev) {
-        return false;
-    }
-    target_mac_norm.is_none_or(|mac| matches_bt_mac(dev, mac))
+    let desc = InputDeviceDescriptor::from_udev(dev);
+    matches_bt_hid_descriptor(&desc, target_mac_norm)
 }
 
 #[cfg(test)]
@@ -600,5 +709,159 @@ mod tests {
         assert_eq!(parse_bustype_hex("0x0005"), Some(uapi::BUS_BLUETOOTH));
         assert_eq!(parse_bustype_hex("0003"), Some(0x0003));
         assert_eq!(parse_bustype_hex("xyz"), None);
+    }
+
+    #[test]
+    fn parse_rel_has_xy_handles_single_and_multi_word_bitmasks() {
+        assert!(parse_rel_has_xy("3"));
+        assert!(parse_rel_has_xy("103\n"));
+        assert!(parse_rel_has_xy("0 3"));
+        assert!(parse_rel_has_xy("00000000 00000103\n"));
+        assert!(parse_rel_has_xy("1 0000000000000003"));
+        assert!(parse_rel_has_xy("0x3"));
+
+        // High-word bits do not set REL_X/REL_Y in word 0
+        assert!(!parse_rel_has_xy("3 0"));
+        assert!(!parse_rel_has_xy("00000003 00000000"));
+        // Partial axes or wheel-only are rejected
+        assert!(!parse_rel_has_xy("1"));
+        assert!(!parse_rel_has_xy("2"));
+        assert!(!parse_rel_has_xy("100"));
+        assert!(!parse_rel_has_xy("0"));
+        assert!(!parse_rel_has_xy(""));
+        assert!(!parse_rel_has_xy("   "));
+        assert!(!parse_rel_has_xy("00000000 nothex"));
+    }
+
+    #[test]
+    fn avrcp_virtual_uinput_rejected_even_with_matching_mac() {
+        let target_mac = "aabbccddeeff";
+        let avrcp = InputDeviceDescriptor {
+            is_event_device: true,
+            is_bluetooth: true,
+            has_hid_backing: false,
+            id_input_mouse: false,
+            id_input_keyboard: true,
+            has_rel_xy: false,
+            names: vec!["Pixel 8 Pro (AVRCP)".to_owned()],
+            macs_norm: vec![target_mac.to_owned()],
+        };
+        assert!(!matches_bt_hid_descriptor(&avrcp, Some(target_mac)));
+        assert!(!matches_bt_hid_descriptor(&avrcp, None));
+
+        // Even if AVRCP somehow exposed pointer bits, "avrcp" name is unconditionally rejected
+        let avrcp_with_mouse = InputDeviceDescriptor {
+            id_input_mouse: true,
+            has_rel_xy: true,
+            has_hid_backing: true,
+            ..avrcp
+        };
+        assert!(!matches_bt_hid_descriptor(&avrcp_with_mouse, Some(target_mac)));
+
+        // Headset / handsfree / audio media-only without pointer also rejected
+        for name in [
+            "WH-1000XM5 Headset",
+            "Car Hands-Free",
+            "Bluetooth Audio Control",
+        ] {
+            let media_node = InputDeviceDescriptor {
+                is_event_device: true,
+                is_bluetooth: true,
+                has_hid_backing: true,
+                id_input_mouse: false,
+                id_input_keyboard: true,
+                has_rel_xy: false,
+                names: vec![name.to_owned()],
+                macs_norm: vec![target_mac.to_owned()],
+            };
+            assert!(
+                !matches_bt_hid_descriptor(&media_node, Some(target_mac)),
+                "expected rejection for {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn real_bt_hid_mouse_keyboard_combo_accepted() {
+        let target_mac = "aabbccddeeff";
+        let combo = InputDeviceDescriptor {
+            is_event_device: true,
+            is_bluetooth: true,
+            has_hid_backing: true,
+            id_input_mouse: true,
+            id_input_keyboard: true,
+            has_rel_xy: true,
+            names: vec!["Pixel 8 Pro".to_owned()],
+            macs_norm: vec![target_mac.to_owned()],
+        };
+        assert!(matches_bt_hid_descriptor(&combo, Some(target_mac)));
+        assert!(matches_bt_hid_descriptor(&combo, Some("AA:BB:CC:DD:EE:FF")));
+        assert!(matches_bt_hid_descriptor(&combo, None));
+
+        // Real BT HID keyboard without pointer (has kernel HID backing)
+        let keyboard_only = InputDeviceDescriptor {
+            id_input_mouse: false,
+            has_rel_xy: false,
+            id_input_keyboard: true,
+            ..combo.clone()
+        };
+        assert!(matches_bt_hid_descriptor(&keyboard_only, Some(target_mac)));
+
+        // BT mouse exposing REL_X|REL_Y even without explicit HID ancestor
+        let rel_mouse = InputDeviceDescriptor {
+            has_hid_backing: false,
+            id_input_mouse: false,
+            id_input_keyboard: false,
+            has_rel_xy: true,
+            ..combo
+        };
+        assert!(matches_bt_hid_descriptor(&rel_mouse, Some(target_mac)));
+    }
+
+    #[test]
+    fn bt_hid_wrong_mac_rejected() {
+        let dev = InputDeviceDescriptor {
+            is_event_device: true,
+            is_bluetooth: true,
+            has_hid_backing: true,
+            id_input_mouse: true,
+            id_input_keyboard: true,
+            has_rel_xy: true,
+            names: vec!["Pixel 8 Pro".to_owned()],
+            macs_norm: vec!["112233445566".to_owned()],
+        };
+        assert!(!matches_bt_hid_descriptor(&dev, Some("aabbccddeeff")));
+
+        let no_mac = InputDeviceDescriptor {
+            macs_norm: vec![],
+            ..dev
+        };
+        assert!(!matches_bt_hid_descriptor(&no_mac, Some("aabbccddeeff")));
+    }
+
+    #[test]
+    fn consumer_control_only_hid_rejected() {
+        let target_mac = "aabbccddeeff";
+        let consumer_only = InputDeviceDescriptor {
+            is_event_device: true,
+            is_bluetooth: true,
+            has_hid_backing: true,
+            id_input_mouse: false,
+            id_input_keyboard: false,
+            has_rel_xy: false,
+            names: vec!["Pixel 8 Pro Consumer Control".to_owned()],
+            macs_norm: vec![target_mac.to_owned()],
+        };
+        assert!(!matches_bt_hid_descriptor(&consumer_only, Some(target_mac)));
+        assert!(!matches_bt_hid_descriptor(&consumer_only, None));
+
+        // Virtual non-HID uinput keyboard without pointer also rejected
+        let virtual_kbd = InputDeviceDescriptor {
+            has_hid_backing: false,
+            id_input_keyboard: true,
+            names: vec!["Generic Virtual BT Keys".to_owned()],
+            ..consumer_only
+        };
+        assert!(!matches_bt_hid_descriptor(&virtual_kbd, Some(target_mac)));
     }
 }

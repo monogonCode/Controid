@@ -720,14 +720,30 @@ install_pc() {
         gtk-update-icon-cache -f -t "$ICONS_DIR" >/dev/null 2>&1 || true
     fi
 
+    local desktop_installed=0
     if [ -f "$ROOT_DIR/systemd/controid.desktop" ]; then
         mkdir -p "$APPLICATIONS_DIR"
         sed "s|^Exec=controid-gui|Exec=$BIN_DIR/controid-gui|" \
             "$ROOT_DIR/systemd/controid.desktop" > "$APPLICATIONS_DIR/controid.desktop"
         chmod 644 "$APPLICATIONS_DIR/controid.desktop"
-        if command -v update-desktop-database >/dev/null 2>&1; then
-            update-desktop-database "$APPLICATIONS_DIR" >/dev/null 2>&1 || true
-        fi
+        desktop_installed=1
+    fi
+    if [ -f "$ROOT_DIR/systemd/controid-control.desktop" ]; then
+        mkdir -p "$APPLICATIONS_DIR"
+        sed "s|^Exec=controid-gui|Exec=$BIN_DIR/controid-gui|" \
+            "$ROOT_DIR/systemd/controid-control.desktop" > "$APPLICATIONS_DIR/controid-control.desktop"
+        chmod 644 "$APPLICATIONS_DIR/controid-control.desktop"
+        desktop_installed=1
+    fi
+    if [ -f "$ROOT_DIR/systemd/controid-send.desktop" ]; then
+        mkdir -p "$APPLICATIONS_DIR"
+        sed "s|^Exec=controid|Exec=$BIN_DIR/controid|" \
+            "$ROOT_DIR/systemd/controid-send.desktop" > "$APPLICATIONS_DIR/controid-send.desktop"
+        chmod 644 "$APPLICATIONS_DIR/controid-send.desktop"
+        desktop_installed=1
+    fi
+    if [ "$desktop_installed" -eq 1 ] && command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database "$APPLICATIONS_DIR" >/dev/null 2>&1 || true
     fi
 
     ensure_local_bin_in_path

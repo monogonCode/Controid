@@ -31,9 +31,13 @@ pub struct NetworkConfig {
     pub reconnect_cooldown_secs: u64,
     pub max_retries: u32,
     pub tcp_port: u16,
+    pub discovery_port: u16,
     pub gateway_ip: String,
     pub connection_mode: String,
     pub direct_host: String,
+    pub auto_hotspot: bool,
+    pub auto_connect_lan: bool,
+    pub require_encryption: bool,
 }
 
 impl Default for NetworkConfig {
@@ -42,9 +46,13 @@ impl Default for NetworkConfig {
             reconnect_cooldown_secs: 30,
             max_retries: 4,
             tcp_port: 55777,
+            discovery_port: 55778,
             gateway_ip: "192.168.43.1".to_string(),
             connection_mode: "auto".to_string(),
             direct_host: String::new(),
+            auto_hotspot: false,
+            auto_connect_lan: true,
+            require_encryption: true,
         }
     }
 }
@@ -114,6 +122,32 @@ pub fn expand_tilde(raw: &str) -> PathBuf {
     PathBuf::from(trimmed)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContinuityConfig {
+    pub notifications_enabled: bool,
+    pub auto_open_handoff_urls: bool,
+    pub sync_phone_media: bool,
+    pub downloads_dir: String,
+    pub auto_copy_otp: bool,
+    pub auto_pause_pc_media: bool,
+    pub battery_alerts: bool,
+}
+
+impl Default for ContinuityConfig {
+    fn default() -> Self {
+        Self {
+            notifications_enabled: true,
+            auto_open_handoff_urls: true,
+            sync_phone_media: true,
+            downloads_dir: "~/Downloads/Controid".to_string(),
+            auto_copy_otp: true,
+            auto_pause_pc_media: true,
+            battery_alerts: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -121,6 +155,7 @@ pub struct AppConfig {
     pub network: NetworkConfig,
     pub streaming: StreamingConfig,
     pub files: FilesConfig,
+    pub continuity: ContinuityConfig,
 }
 
 impl AppConfig {
@@ -379,5 +414,100 @@ mod tests {
         let expected_home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
         assert_eq!(cfg.resolved_mount_point(), expected_home.join("Controid"));
         assert_eq!(expand_tilde("/mnt/phone"), PathBuf::from("/mnt/phone"));
+    }
+
+    #[test]
+    fn legacy_toml_without_sprint1_network_fields_loads_defaults() {
+        let dir = temp_dir("legacy-network");
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        let legacy_toml = r#"
+[device]
+mac_address = "11:22:33:44:55:66"
+hotspot_ssid = "LegacyHotspot"
+
+[network]
+reconnect_cooldown_secs = 15
+max_retries = 3
+tcp_port = 55777
+gateway_ip = "192.168.43.1"
+connection_mode = "auto"
+direct_host = ""
+"#;
+        fs::write(&cfg_path, legacy_toml).unwrap();
+
+        let cfg = AppConfig::load_or_default_at(&cfg_path).unwrap();
+        assert_eq!(cfg.network.reconnect_cooldown_secs, 15);
+        assert_eq!(cfg.network.max_retries, 3);
+        assert_eq!(cfg.network.tcp_port, 55777);
+        assert_eq!(cfg.network.discovery_port, 55778);
+        assert!(!cfg.network.auto_hotspot);
+        assert!(cfg.network.auto_connect_lan);
+        assert!(cfg.network.require_encryption);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_toml_defaults_require_encryption_true_and_allows_explicit_false() {
+        let dir = temp_dir("require-encryption");
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+
+        let legacy_toml = "[network]\ntcp_port = 55777\n";
+        fs::write(&cfg_path, legacy_toml).unwrap();
+        let legacy_cfg = AppConfig::load_or_default_at(&cfg_path).unwrap();
+        assert!(legacy_cfg.network.require_encryption);
+
+        let explicit_false_toml = "[network]\nrequire_encryption = false\n";
+        fs::write(&cfg_path, explicit_false_toml).unwrap();
+        let disabled_cfg = AppConfig::load_or_default_at(&cfg_path).unwrap();
+        assert!(!disabled_cfg.network.require_encryption);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_toml_defaults_continuity_true_and_allows_explicit_false() {
+        let dir = temp_dir("continuity-defaults");
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+
+        fs::write(&cfg_path, "[network]\ntcp_port = 55777\n").unwrap();
+        let legacy_cfg = AppConfig::load_or_default_at(&cfg_path).unwrap();
+        assert!(legacy_cfg.continuity.notifications_enabled);
+        assert!(legacy_cfg.continuity.auto_open_handoff_urls);
+        assert!(legacy_cfg.continuity.sync_phone_media);
+        assert_eq!(legacy_cfg.continuity.downloads_dir, "~/Downloads/Controid");
+        assert!(legacy_cfg.continuity.auto_copy_otp);
+        assert!(legacy_cfg.continuity.auto_pause_pc_media);
+        assert!(legacy_cfg.continuity.battery_alerts);
+
+        let explicit_toml = r#"
+[continuity]
+notifications_enabled = false
+auto_open_handoff_urls = false
+sync_phone_media = false
+downloads_dir = "/tmp/controid-downloads"
+auto_copy_otp = false
+auto_pause_pc_media = false
+battery_alerts = false
+"#;
+        fs::write(&cfg_path, explicit_toml).unwrap();
+        let custom_cfg = AppConfig::load_or_default_at(&cfg_path).unwrap();
+        assert!(!custom_cfg.continuity.notifications_enabled);
+        assert!(!custom_cfg.continuity.auto_open_handoff_urls);
+        assert!(!custom_cfg.continuity.sync_phone_media);
+        assert_eq!(custom_cfg.continuity.downloads_dir, "/tmp/controid-downloads");
+        assert!(!custom_cfg.continuity.auto_copy_otp);
+        assert!(!custom_cfg.continuity.auto_pause_pc_media);
+        assert!(!custom_cfg.continuity.battery_alerts);
+
+        let roundtrip_path = dir.join("roundtrip.toml");
+        custom_cfg.save_to(&roundtrip_path).unwrap();
+        let reloaded = AppConfig::load_or_default_at(&roundtrip_path).unwrap();
+        assert_eq!(reloaded, custom_cfg);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

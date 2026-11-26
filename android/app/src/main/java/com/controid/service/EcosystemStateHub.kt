@@ -1,5 +1,6 @@
 package com.controid.service
 
+import android.net.Uri
 import androidx.compose.ui.graphics.ImageBitmap
 import com.controid.clipboard.ClipboardEntry
 import com.controid.dock.DockLaunchFeedback
@@ -18,6 +19,13 @@ enum class ShizukuState {
     DAEMON_UNAVAILABLE
 }
 
+data class DiscoveredPcUi(
+    val ip: String,
+    val port: Int,
+    val name: String,
+    val pubkeyFp: String?
+)
+
 data class EcosystemSnapshot(
     val shizukuState: ShizukuState = ShizukuState.UNAVAILABLE,
     val bleActive: Boolean = false,
@@ -35,19 +43,28 @@ data class EcosystemSnapshot(
     val hotspotSsid: String? = null,
     val hotspotBand5Ghz: Boolean = true,
     val tcpAuthenticated: Boolean = false,
+    val tcpEncrypted: Boolean = false,
     val peerAddress: String? = null,
+    val localLanIp: String? = null,
+    val wifiConnected: Boolean = false,
+    val discoveredPcs: List<DiscoveredPcUi> = emptyList(),
     val clipboardBackgroundGranted: Boolean = false,
     val streamWidth: Int = 0,
     val streamHeight: Int = 0,
     val streamFps: Int = 0,
     val streamBitrateMbps: Int = 0,
-    val streamCodec: String = "H.264"
+    val streamCodec: String = "H.264",
+    val notificationAccessEnabled: Boolean = false,
+    val findPhoneActive: Boolean = false,
+    val fileTransferStatus: String? = null,
+    val overlayPermissionGranted: Boolean = false
 )
 
 interface EcosystemCommands {
     fun requestShizukuPermission()
     fun startHotspot(prefer5Ghz: Boolean = true)
     fun stopHotspot()
+    fun discoverAndConnectPc()
     fun clearPairing()
     fun sendClipboardNow()
     fun copyClipboardEntry(entry: ClipboardEntry)
@@ -62,6 +79,12 @@ interface EcosystemCommands {
     fun setDockPinned(desktopId: String, pinned: Boolean)
     fun setDockPinnedOrder(pinnedIds: List<String>)
     fun sendDockSystemAction(action: String, value: String? = null)
+    fun stopFindPhone()
+    fun sendHandoffUrl(url: String, title: String? = null): Boolean
+    fun refreshNotificationAccess()
+    fun refreshOverlayPermission()
+    fun sendSharedTextToClipboard(text: String)
+    fun sendFileUris(uris: List<Uri>)
 }
 
 object EcosystemStateHub {
@@ -138,6 +161,11 @@ object EcosystemStateHub {
         commands?.stopHotspot()
     }
 
+    fun discoverAndConnectPc() {
+        commands?.discoverAndConnectPc()
+            ?: setError("Service not running yet")
+    }
+
     fun clearPairing() {
         commands?.clearPairing()
     }
@@ -193,6 +221,36 @@ object EcosystemStateHub {
 
     fun sendDockSystemAction(action: String, value: String? = null) {
         commands?.sendDockSystemAction(action, value)
+    }
+
+    fun stopFindPhone() {
+        commands?.stopFindPhone()
+    }
+
+    fun sendHandoffUrl(url: String, title: String? = null): Boolean {
+        return commands?.sendHandoffUrl(url, title) ?: run {
+            setError("Service not running yet")
+            false
+        }
+    }
+
+    fun refreshNotificationAccess() {
+        commands?.refreshNotificationAccess()
+    }
+
+    fun refreshOverlayPermission() {
+        commands?.refreshOverlayPermission()
+    }
+
+    fun sendSharedTextToClipboard(text: String) {
+        commands?.sendSharedTextToClipboard(text)
+            ?: setError("Service not running yet")
+    }
+
+    fun sendFileUris(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        commands?.sendFileUris(uris)
+            ?: setError("Service not running yet")
     }
 
     fun formatPublicKeyFingerprint(pubkey: ByteArray): String {

@@ -3,4 +3,10 @@
     <cache-path
         name="clipboard_received"
         path="clipboard_received/" />
+    <external-path
+        name="external_downloads"
+        path="Download/" />
+    <external-files-path
+        name="app_downloads"
+        path="Download/" />
 </paths>

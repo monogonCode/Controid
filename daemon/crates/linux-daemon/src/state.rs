@@ -38,6 +38,9 @@ pub struct DaemonTelemetry {
     pub charging: bool,
     pub tethering: bool,
     pub hid_connected: bool,
+    pub transport: String,
+    pub peer_ip: Option<String>,
+    pub encrypted: bool,
 }
 
 impl Default for DaemonTelemetry {
@@ -48,6 +51,9 @@ impl Default for DaemonTelemetry {
             charging: false,
             tethering: false,
             hid_connected: false,
+            transport: "none".to_string(),
+            peer_ip: None,
+            encrypted: false,
         }
     }
 }
@@ -118,6 +124,10 @@ pub enum DaemonCommand {
         timeout_secs: u64,
         reply: oneshot::Sender<Result<serde_json::Value, CommandError>>,
     },
+    DiscoverLanDevices {
+        timeout_secs: u64,
+        reply: oneshot::Sender<Result<serde_json::Value, CommandError>>,
+    },
     MountFiles {
         mount_point: Option<String>,
         reply: oneshot::Sender<Result<serde_json::Value, CommandError>>,
@@ -130,6 +140,55 @@ pub enum DaemonCommand {
     },
     SendRemoteKey {
         keycode: u16,
+        reply: oneshot::Sender<Result<(), CommandError>>,
+    },
+    NotificationsList {
+        reply: oneshot::Sender<Result<serde_json::Value, CommandError>>,
+    },
+    NotificationsDismiss {
+        key: String,
+        reply: oneshot::Sender<Result<(), CommandError>>,
+    },
+    NotificationsReply {
+        key: String,
+        text: String,
+        reply: oneshot::Sender<Result<(), CommandError>>,
+    },
+    NotificationsAction {
+        key: String,
+        action_id: String,
+        reply: oneshot::Sender<Result<(), CommandError>>,
+    },
+    HandoffOpen {
+        url: String,
+        title: Option<String>,
+        reply: oneshot::Sender<Result<(), CommandError>>,
+    },
+    FindPhone {
+        active: bool,
+        duration_secs: Option<u16>,
+        reply: oneshot::Sender<Result<serde_json::Value, CommandError>>,
+    },
+    PhoneMediaStatus {
+        reply: oneshot::Sender<Result<serde_json::Value, CommandError>>,
+    },
+    PhoneMediaControl {
+        action: String,
+        reply: oneshot::Sender<Result<(), CommandError>>,
+    },
+    SendFile {
+        path: String,
+        reply: oneshot::Sender<Result<serde_json::Value, CommandError>>,
+    },
+    FileTransfers {
+        reply: oneshot::Sender<Result<serde_json::Value, CommandError>>,
+    },
+    SendRemoteInput {
+        event: core_protocol::RemoteInputEvent,
+        reply: oneshot::Sender<Result<(), CommandError>>,
+    },
+    SendRemoteText {
+        text: String,
         reply: oneshot::Sender<Result<(), CommandError>>,
     },
 }

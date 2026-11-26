@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Controid Control Universal
+Comment=Controla el puntero y teclado de Android desde el PC
+Exec=controid-gui --control --toggle
+Icon=controid
+Terminal=false
+Categories=Utility;System;
+Keywords=Android;Mouse;Keyboard;Control;Universal;
+StartupNotify=false
+StartupWMClass=org.controid.UniversalControl

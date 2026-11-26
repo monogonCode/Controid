@@ -1,9 +1,11 @@
 use anyhow::{Context, Result, anyhow, bail};
 use core_protocol::{IdentityKeyPair, LinkStatus};
 use futures::StreamExt;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::pin::Pin;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
@@ -19,6 +21,7 @@ pub const SERVICE_UUID: &str = "0000a001-0000-1000-8000-00805f9b34fb";
 pub const CHAR_STATE_TRIGGER_UUID: &str = "0000b001-0000-1000-8000-00805f9b34fb";
 pub const CHAR_AUTH_CHALLENGE_UUID: &str = "0000b002-0000-1000-8000-00805f9b34fb";
 pub const CHAR_LINK_STATUS_UUID: &str = "0000b003-0000-1000-8000-00805f9b34fb";
+pub const CHAR_NETWORK_INFO_UUID: &str = "0000b004-0000-1000-8000-00805f9b34fb";
 pub const HID_PROFILE_UUID: &str = "00001124-0000-1000-8000-00805f9b34fb";
 
 const BLUEZ_SERVICE: &str = "org.bluez";
@@ -26,6 +29,8 @@ const BLUEZ_ADAPTER_IFACE: &str = "org.bluez.Adapter1";
 const BLUEZ_DEVICE_IFACE: &str = "org.bluez.Device1";
 const BLUEZ_BEARER_LE1_IFACE: &str = "org.bluez.Bearer.LE1";
 const BLUEZ_BEARER_BREDR1_IFACE: &str = "org.bluez.Bearer.BREDR1";
+const BLUEZ_INPUT1_IFACE: &str = "org.bluez.Input1";
+const BLUEZ_MEDIA_CONTROL1_IFACE: &str = "org.bluez.MediaControl1";
 const BLUEZ_GATT_CHAR_IFACE: &str = "org.bluez.GattCharacteristic1";
 const DBUS_PROPS_IFACE: &str = "org.freedesktop.DBus.Properties";
 
@@ -38,9 +43,53 @@ const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const DBUS_CALL_TIMEOUT: Duration = Duration::from_secs(6);
 
 static BLE_OP_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+const INTERNAL_BLE_SUPPRESS_MS: u64 = 8_000;
+static INTERNAL_BLE_OPS_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static INTERNAL_BLE_SUPPRESS_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+static BLE_MONO_EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
 
 fn ble_op_lock() -> &'static Mutex<()> {
     BLE_OP_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn now_ms() -> u64 {
+    // Offset by +1 so timestamps are >= 1 while 0 denotes "never suppressed".
+    let elapsed = BLE_MONO_EPOCH
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis();
+    u64::try_from(elapsed).unwrap_or(u64::MAX - 1).saturating_add(1)
+}
+
+fn refresh_internal_ble_suppress_window() {
+    INTERNAL_BLE_SUPPRESS_UNTIL_MS.store(
+        now_ms().saturating_add(INTERNAL_BLE_SUPPRESS_MS),
+        Ordering::SeqCst,
+    );
+}
+
+struct InternalBleGuard;
+
+impl InternalBleGuard {
+    fn enter() -> Self {
+        INTERNAL_BLE_OPS_ACTIVE.fetch_add(1, Ordering::SeqCst);
+        refresh_internal_ble_suppress_window();
+        Self
+    }
+}
+
+impl Drop for InternalBleGuard {
+    fn drop(&mut self) {
+        refresh_internal_ble_suppress_window();
+        INTERNAL_BLE_OPS_ACTIVE.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn is_internal_ble_suppressed() -> bool {
+    if INTERNAL_BLE_OPS_ACTIVE.load(Ordering::SeqCst) > 0 {
+        return true;
+    }
+    now_ms() < INTERNAL_BLE_SUPPRESS_UNTIL_MS.load(Ordering::SeqCst)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,10 +100,45 @@ pub struct DiscoveredDevice {
     pub connected: bool,
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerNetworkInfo {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub lan_ip: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub ap_ip: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub vpn_ip: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub port: u16,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub wifi: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub ap: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub ssid: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct HotspotTriggerResult {
+    pub mac: String,
+    pub paired: bool,
+    pub network_info: Option<PeerNetworkInfo>,
+}
+
 struct GattCharacteristics {
     auth_challenge: OwnedObjectPath,
     state_trigger: OwnedObjectPath,
     link_status: OwnedObjectPath,
+    network_info: Option<OwnedObjectPath>,
 }
 
 pub struct BleGattClient;
@@ -267,6 +351,83 @@ async fn is_bredr_connected(conn: &zbus::Connection, dev_path: &str) -> bool {
         .unwrap_or(false)
 }
 
+async fn has_bluez_interface(conn: &zbus::Connection, dev_path: &str, iface: &str) -> bool {
+    let body = (iface,);
+    let call = conn.call_method(
+        Some(BLUEZ_SERVICE),
+        dev_path,
+        Some(DBUS_PROPS_IFACE),
+        "GetAll",
+        &body,
+    );
+    matches!(
+        tokio::time::timeout(DISCONNECT_TIMEOUT, call).await,
+        Ok(Ok(_))
+    )
+}
+
+fn device_ifaces_require_preserve<K>(ifaces: &HashMap<K, HashMap<String, OwnedValue>>) -> bool
+where
+    K: std::borrow::Borrow<str> + Eq + std::hash::Hash,
+{
+    if ifaces.contains_key(BLUEZ_INPUT1_IFACE) || ifaces.contains_key(BLUEZ_MEDIA_CONTROL1_IFACE) {
+        return true;
+    }
+    if ifaces
+        .get(BLUEZ_BEARER_BREDR1_IFACE)
+        .and_then(|props| props.get("Connected"))
+        .and_then(|v| value_as_bool(v))
+        == Some(true)
+    {
+        return true;
+    }
+    if let Some(dev_props) = ifaces.get(BLUEZ_DEVICE_IFACE) {
+        if props_is_paired(dev_props) {
+            return true;
+        }
+        if dev_props
+            .get("UUIDs")
+            .and_then(|v| value_as_str_vec(v))
+            .is_some_and(|uuids| has_uuid(&uuids, HID_PROFILE_UUID))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+async fn should_skip_device_disconnect(conn: &zbus::Connection, dev_path: &str) -> bool {
+    if is_bredr_connected(conn, dev_path).await {
+        return true;
+    }
+
+    if let Ok(objects) = get_managed_objects(conn).await
+        && let Some((_, ifaces)) = objects.iter().find(|(p, _)| p.as_str() == dev_path)
+    {
+        return device_ifaces_require_preserve(ifaces);
+    }
+
+    // Fallback when GetManagedObjects fails or device disappeared: fail safe for paired/HID.
+    match get_device_prop::<bool>(conn, dev_path, "Paired").await {
+        Ok(true) | Err(_) => return true,
+        Ok(false) => {}
+    }
+    if get_device_prop::<bool>(conn, dev_path, "Bonded")
+        .await
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if get_device_prop::<Vec<String>>(conn, dev_path, "UUIDs")
+        .await
+        .is_ok_and(|uuids| has_uuid(&uuids, HID_PROFILE_UUID))
+    {
+        return true;
+    }
+    has_bluez_interface(conn, dev_path, BLUEZ_INPUT1_IFACE).await
+        || has_bluez_interface(conn, dev_path, BLUEZ_MEDIA_CONTROL1_IFACE).await
+}
+
 async fn disconnect_device_best_effort(conn: &zbus::Connection, dev_path: &str) {
     let le_call = conn.call_method(
         Some(BLUEZ_SERVICE),
@@ -291,8 +452,11 @@ async fn disconnect_device_best_effort(conn: &zbus::Connection, dev_path: &str) 
         Ok(Err(_)) => {}
     }
 
-    if is_bredr_connected(conn, dev_path).await {
-        debug!(device = dev_path, "skipping Device1.Disconnect because BR/EDR bearer is active");
+    if should_skip_device_disconnect(conn, dev_path).await {
+        debug!(
+            device = dev_path,
+            "skipping Device1.Disconnect to preserve paired/HID/BR-EDR Bluetooth connection"
+        );
         return;
     }
 
@@ -304,7 +468,7 @@ async fn disconnect_device_best_effort(conn: &zbus::Connection, dev_path: &str) 
         &(),
     );
     match tokio::time::timeout(DISCONNECT_TIMEOUT, call).await {
-        Ok(Ok(_)) => debug!(device = dev_path, "disconnected BlueZ device"),
+        Ok(Ok(_)) => debug!(device = dev_path, "disconnected BlueZ LE RPA device"),
         Ok(Err(err)) => debug!(device = dev_path, error = %err, "BlueZ Disconnect ignored"),
         Err(_) => debug!(device = dev_path, "BlueZ Disconnect timed out"),
     }
@@ -400,6 +564,7 @@ async fn find_gatt_characteristics(
     let mut auth_challenge = None;
     let mut state_trigger = None;
     let mut link_status = None;
+    let mut network_info = None;
 
     for (path, ifaces) in objects {
         if !path.as_str().starts_with(&prefix) {
@@ -414,6 +579,8 @@ async fn find_gatt_characteristics(
                 state_trigger = Some(path);
             } else if uuid.eq_ignore_ascii_case(CHAR_LINK_STATUS_UUID) {
                 link_status = Some(path);
+            } else if uuid.eq_ignore_ascii_case(CHAR_NETWORK_INFO_UUID) {
+                network_info = Some(path);
             }
         }
     }
@@ -428,6 +595,7 @@ async fn find_gatt_characteristics(
         link_status: link_status.ok_or_else(|| {
             anyhow!("missing GATT characteristic LINK_STATUS ({CHAR_LINK_STATUS_UUID})")
         })?,
+        network_info,
     })
 }
 
@@ -928,13 +1096,69 @@ async fn authenticate_gatt(
     Ok(())
 }
 
+fn parse_network_info(bytes: &[u8]) -> Option<PeerNetworkInfo> {
+    if bytes.is_empty() {
+        return None;
+    }
+    match serde_json::from_slice::<PeerNetworkInfo>(bytes) {
+        Ok(mut info) => {
+            info.lan_ip = info.lan_ip.trim().to_string();
+            info.ap_ip = info.ap_ip.trim().to_string();
+            info.vpn_ip = info.vpn_ip.trim().to_string();
+            Some(info)
+        }
+        Err(err) => {
+            debug!(error = %err, "invalid JSON payload in NETWORK_INFO GATT characteristic");
+            None
+        }
+    }
+}
+
+async fn read_network_info(
+    conn: &zbus::Connection,
+    chars: &GattCharacteristics,
+) -> Option<PeerNetworkInfo> {
+    let char_path = chars.network_info.as_ref()?;
+    let bytes = match read_char_value(conn, char_path.as_str()).await {
+        Ok(b) => b,
+        Err(err) => {
+            debug!(error = %err, "failed to read NETWORK_INFO GATT characteristic");
+            return None;
+        }
+    };
+    parse_network_info(&bytes)
+}
+
+pub async fn probe_network_info(
+    conn: &zbus::Connection,
+    mac: &str,
+    service_uuid: &str,
+    signer: &IdentityKeyPair,
+) -> Result<(String, bool, Option<PeerNetworkInfo>)> {
+    let _ble_guard = ble_op_lock().lock().await;
+    let _internal_guard = InternalBleGuard::enter();
+    let (dev_path, active_mac, active_paired, chars) =
+        resolve_and_connect_hybrid(conn, mac, service_uuid).await?;
+
+    let gatt_result = async {
+        authenticate_gatt(conn, chars.auth_challenge.as_str(), signer).await?;
+        let net_info = read_network_info(conn, &chars).await;
+        Ok((active_mac, active_paired, net_info))
+    }
+    .await;
+
+    disconnect_device_best_effort(conn, dev_path.as_str()).await;
+    gatt_result
+}
+
 pub async fn trigger_hotspot_and_wait(
     conn: &zbus::Connection,
     mac: &str,
     service_uuid: &str,
     signer: &IdentityKeyPair,
-) -> Result<(String, bool)> {
+) -> Result<HotspotTriggerResult> {
     let _ble_guard = ble_op_lock().lock().await;
+    let _internal_guard = InternalBleGuard::enter();
     let (dev_path, active_mac, active_paired, chars) =
         resolve_and_connect_hybrid(conn, mac, service_uuid).await?;
 
@@ -981,9 +1205,9 @@ pub async fn trigger_hotspot_and_wait(
         let mut poll_interval = tokio::time::interval(Duration::from_secs(3));
         poll_interval.tick().await;
 
-        let check_status_byte = |code: u8| -> Option<Result<(String, bool)>> {
+        let check_status_byte = |code: u8| -> Option<Result<()>> {
             match LinkStatus::try_from(code) {
-                Ok(LinkStatus::Active) => Some(Ok((active_mac.clone(), active_paired))),
+                Ok(LinkStatus::Active) => Some(Ok(())),
                 Ok(LinkStatus::Idle | LinkStatus::Starting) => {
                     debug!(status = code, "LINK_STATUS intermediate state");
                     None
@@ -1056,7 +1280,25 @@ pub async fn trigger_hotspot_and_wait(
         )
         .await;
 
-        outcome
+        outcome?;
+
+        let mut network_info = read_network_info(conn, &chars).await;
+        if chars.network_info.is_some()
+            && network_info
+                .as_ref()
+                .is_none_or(|info| info.ap_ip.trim().is_empty())
+        {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            if let Some(retry) = read_network_info(conn, &chars).await {
+                network_info = Some(retry);
+            }
+        }
+
+        Ok(HotspotTriggerResult {
+            mac: active_mac,
+            paired: active_paired,
+            network_info,
+        })
     }
     .await;
 
@@ -1071,6 +1313,7 @@ pub async fn stop_hotspot(
     signer: &IdentityKeyPair,
 ) -> Result<()> {
     let _ble_guard = ble_op_lock().lock().await;
+    let _internal_guard = InternalBleGuard::enter();
     let (dev_path, _active_mac, _paired, chars) =
         resolve_and_connect_hybrid(conn, mac, service_uuid).await?;
 
@@ -1281,6 +1524,7 @@ pub async fn ensure_hid_profile_connected(conn: &zbus::Connection, mac: &str) {
     if trimmed.is_empty() {
         return;
     }
+    let _internal_guard = InternalBleGuard::enter();
     let Ok(objects) = get_managed_objects(conn).await else {
         return;
     };
@@ -1401,6 +1645,10 @@ pub fn spawn_bt_reconnect_monitor(
                         && let Some(connected) = value_as_bool(connected_val)
                     {
                         if connected {
+                            if is_internal_ble_suppressed() {
+                                debug!(mac = %mac, "ignoring BlueZ Device1 Connected=true during internal BLE operation cooldown");
+                                continue;
+                            }
                             debug!(mac = %mac, cooldown_secs, "BlueZ Device1 Connected=true; (re)arming trailing-edge debounce");
                             debounce = Some(Box::pin(tokio::time::sleep(cooldown)));
                         } else {
@@ -1450,5 +1698,132 @@ mod tests {
             let err = map_link_status_error(st).expect("error expected");
             assert!(err.to_string().contains(code));
         }
+    }
+
+    #[test]
+    fn peer_network_info_deserializes_full_partial_and_null_fields() {
+        let legacy_full = r#"{"lan_ip":"192.168.1.45","ap_ip":"192.168.43.1","port":55777,"wifi":true,"ap":true,"ssid":"MyPhoneAP"}"#;
+        let parsed_legacy = parse_network_info(legacy_full.as_bytes()).unwrap();
+        assert_eq!(
+            parsed_legacy,
+            PeerNetworkInfo {
+                lan_ip: "192.168.1.45".to_string(),
+                ap_ip: "192.168.43.1".to_string(),
+                vpn_ip: String::new(),
+                port: 55777,
+                wifi: true,
+                ap: true,
+                ssid: "MyPhoneAP".to_string(),
+            }
+        );
+
+        let with_vpn = r#"{"lan_ip":" 192.168.1.45 ","ap_ip":" 192.168.43.1 ","vpn_ip":" 100.64.12.34 ","port":55777,"wifi":true,"ap":false,"ssid":"MyPhoneAP"}"#;
+        let parsed_vpn = parse_network_info(with_vpn.as_bytes()).unwrap();
+        assert_eq!(parsed_vpn.lan_ip, "192.168.1.45");
+        assert_eq!(parsed_vpn.ap_ip, "192.168.43.1");
+        assert_eq!(parsed_vpn.vpn_ip, "100.64.12.34");
+
+        let partial = r#"{"lan_ip":"10.0.0.42","wifi":true}"#;
+        let parsed_partial: PeerNetworkInfo = serde_json::from_str(partial).unwrap();
+        assert_eq!(parsed_partial.lan_ip, "10.0.0.42");
+        assert_eq!(parsed_partial.ap_ip, "");
+        assert_eq!(parsed_partial.vpn_ip, "");
+        assert_eq!(parsed_partial.port, 0);
+        assert!(parsed_partial.wifi);
+        assert!(!parsed_partial.ap);
+        assert_eq!(parsed_partial.ssid, "");
+
+        let with_nulls = r#"{"lan_ip":null,"ap_ip":"192.168.149.1","vpn_ip":null,"port":null,"wifi":false,"ap":true,"ssid":null}"#;
+        let parsed_nulls = parse_network_info(with_nulls.as_bytes()).unwrap();
+        assert_eq!(parsed_nulls.lan_ip, "");
+        assert_eq!(parsed_nulls.ap_ip, "192.168.149.1");
+        assert_eq!(parsed_nulls.vpn_ip, "");
+        assert_eq!(parsed_nulls.port, 0);
+        assert!(!parsed_nulls.wifi);
+        assert!(parsed_nulls.ap);
+        assert_eq!(parsed_nulls.ssid, "");
+
+        let empty: PeerNetworkInfo = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, PeerNetworkInfo::default());
+        assert!(parse_network_info(b"").is_none());
+        assert!(parse_network_info(b"not-json").is_none());
+    }
+
+    #[test]
+    fn internal_ble_guard_suppresses_during_active_and_cooldown_window() {
+        INTERNAL_BLE_OPS_ACTIVE.store(0, Ordering::SeqCst);
+        INTERNAL_BLE_SUPPRESS_UNTIL_MS.store(0, Ordering::SeqCst);
+        assert!(!is_internal_ble_suppressed());
+
+        let g1 = InternalBleGuard::enter();
+        assert_eq!(INTERNAL_BLE_OPS_ACTIVE.load(Ordering::SeqCst), 1);
+        assert!(is_internal_ble_suppressed());
+
+        let g2 = InternalBleGuard::enter();
+        assert_eq!(INTERNAL_BLE_OPS_ACTIVE.load(Ordering::SeqCst), 2);
+        assert!(is_internal_ble_suppressed());
+
+        drop(g1);
+        assert_eq!(INTERNAL_BLE_OPS_ACTIVE.load(Ordering::SeqCst), 1);
+        assert!(is_internal_ble_suppressed());
+
+        drop(g2);
+        assert_eq!(INTERNAL_BLE_OPS_ACTIVE.load(Ordering::SeqCst), 0);
+        assert!(is_internal_ble_suppressed());
+        let until = INTERNAL_BLE_SUPPRESS_UNTIL_MS.load(Ordering::SeqCst);
+        assert!(until > now_ms());
+        assert!(until <= now_ms().saturating_add(INTERNAL_BLE_SUPPRESS_MS));
+
+        // Simulate cooldown expiration
+        INTERNAL_BLE_SUPPRESS_UNTIL_MS.store(now_ms().saturating_sub(1), Ordering::SeqCst);
+        assert!(!is_internal_ble_suppressed());
+
+        INTERNAL_BLE_SUPPRESS_UNTIL_MS.store(0, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn preserve_check_protects_paired_and_hid_devices_but_allows_unpaired_le() {
+        let mut dev_props = HashMap::new();
+        dev_props.insert(
+            "Paired".to_string(),
+            OwnedValue::try_from(Value::from(false)).unwrap(),
+        );
+        dev_props.insert(
+            "UUIDs".to_string(),
+            OwnedValue::try_from(Value::from(vec![SERVICE_UUID.to_string()])).unwrap(),
+        );
+        let mut ifaces = HashMap::new();
+        ifaces.insert(BLUEZ_DEVICE_IFACE.to_string(), dev_props);
+        assert!(!device_ifaces_require_preserve(&ifaces));
+
+        // Paired device must be preserved.
+        ifaces
+            .get_mut(BLUEZ_DEVICE_IFACE)
+            .unwrap()
+            .insert("Paired".to_string(), OwnedValue::try_from(Value::from(true)).unwrap());
+        assert!(device_ifaces_require_preserve(&ifaces));
+
+        // Unpaired device with HID UUID must be preserved.
+        let mut hid_props = HashMap::new();
+        hid_props.insert(
+            "Paired".to_string(),
+            OwnedValue::try_from(Value::from(false)).unwrap(),
+        );
+        hid_props.insert(
+            "UUIDs".to_string(),
+            OwnedValue::try_from(Value::from(vec![HID_PROFILE_UUID.to_string()])).unwrap(),
+        );
+        let mut hid_ifaces = HashMap::new();
+        hid_ifaces.insert(BLUEZ_DEVICE_IFACE.to_string(), hid_props);
+        assert!(device_ifaces_require_preserve(&hid_ifaces));
+
+        // Input1 or MediaControl1 interface must be preserved.
+        let mut input_ifaces = HashMap::new();
+        input_ifaces.insert(BLUEZ_INPUT1_IFACE.to_string(), HashMap::new());
+        assert!(device_ifaces_require_preserve(&input_ifaces));
+
+        let mut media_ifaces = HashMap::new();
+        media_ifaces.insert(BLUEZ_MEDIA_CONTROL1_IFACE.to_string(), HashMap::new());
+        assert!(device_ifaces_require_preserve(&media_ifaces));
     }
 }

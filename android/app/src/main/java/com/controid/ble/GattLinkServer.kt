@@ -56,6 +56,7 @@ object BleConstants {
     const val CHAR_STATE_TRIGGER_UUID = "0000b001-0000-1000-8000-00805f9b34fb"
     const val CHAR_AUTH_CHALLENGE_UUID = "0000b002-0000-1000-8000-00805f9b34fb"
     const val CHAR_LINK_STATUS_UUID = "0000b003-0000-1000-8000-00805f9b34fb"
+    const val CHAR_NETWORK_INFO_UUID = "0000b004-0000-1000-8000-00805f9b34fb"
     const val CCCD_UUID = "00002902-0000-1000-8000-00805f9b34fb"
 }
 
@@ -67,7 +68,8 @@ class GattLinkServer(
     private val onStatusUpdate: (LinkStatus, String?) -> Unit = { _, _ -> },
     private val onClientsUpdate: (Int) -> Unit = {},
     private val onBleTriggeredHotspot: () -> Unit = {},
-    private val onPeerPaired: (ByteArray) -> Unit = {}
+    private val onPeerPaired: (ByteArray) -> Unit = {},
+    private val networkInfoProvider: () -> ByteArray = { "{}".toByteArray(Charsets.UTF_8) }
 ) {
     private val appContext = context.applicationContext
     private val secureRandom = SecureRandom()
@@ -243,8 +245,9 @@ class GattLinkServer(
             val addr = device.address ?: return
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
-                    val session = sessions.computeIfAbsent(addr) { DeviceSession(device) }
-                    session.device = device
+                    sessions[addr] = DeviceSession(device).apply {
+                        connected = true
+                    }
                 }
 
                 BluetoothProfile.STATE_DISCONNECTED -> {
@@ -252,7 +255,7 @@ class GattLinkServer(
                     if (started.get() && sessions.isEmpty()) {
                         scope.launch(Dispatchers.IO) {
                             delay(350L)
-                            if (started.get() && sessions.isEmpty() && !_bleActive.value) {
+                            if (started.get() && sessions.isEmpty()) {
                                 startAdvertisingInternal()
                             }
                         }
@@ -289,6 +292,7 @@ class GattLinkServer(
                         session.pendingNonce = nonce
                         session.nonceIssuedAtMs = SystemClock.elapsedRealtime()
                         session.authorized = false
+                        session.pendingNetworkInfo = null
                         nonce
                     } else {
                         session.pendingNonce ?: run {
@@ -299,6 +303,31 @@ class GattLinkServer(
                 }
 
                 CHAR_LINK_STATUS_UUID_OBJ -> byteArrayOf(_linkStatus.value.code)
+
+                CHAR_NETWORK_INFO_UUID_OBJ -> {
+                    if (!session.authorized) {
+                        sendGattResponse(
+                            server,
+                            device,
+                            requestId,
+                            BluetoothGatt.GATT_INSUFFICIENT_AUTHENTICATION,
+                            offset,
+                            null
+                        )
+                        return
+                    }
+                    if (offset == 0) {
+                        val payload = runCatching { networkInfoProvider() }
+                            .getOrElse { "{}".toByteArray(Charsets.UTF_8) }
+                        session.pendingNetworkInfo = payload
+                        payload
+                    } else {
+                        session.pendingNetworkInfo ?: run {
+                            sendGattResponse(server, device, requestId, BluetoothGatt.GATT_FAILURE, offset, null)
+                            return
+                        }
+                    }
+                }
 
                 CHAR_STATE_TRIGGER_UUID_OBJ -> {
                     val activeByte = when (_linkStatus.value) {
@@ -774,9 +803,16 @@ class GattLinkServer(
                 )
             )
 
+            val networkInfoChar = BluetoothGattCharacteristic(
+                CHAR_NETWORK_INFO_UUID_OBJ,
+                BluetoothGattCharacteristic.PROPERTY_READ,
+                BluetoothGattCharacteristic.PERMISSION_READ
+            )
+
             service.addCharacteristic(triggerChar)
             service.addCharacteristic(authChar)
             service.addCharacteristic(statusChar)
+            service.addCharacteristic(networkInfoChar)
 
             gattServer = server
             linkStatusCharacteristic = statusChar
@@ -974,10 +1010,12 @@ class GattLinkServer(
     private class DeviceSession(
         @Volatile var device: BluetoothDevice
     ) {
+        @Volatile var connected: Boolean = false
         @Volatile var pendingNonce: ByteArray? = null
         @Volatile var nonceIssuedAtMs: Long = 0L
         @Volatile var authorized: Boolean = false
         @Volatile var cccdEnabled: Boolean = false
+        @Volatile var pendingNetworkInfo: ByteArray? = null
         private val preparedWrites = LinkedHashMap<UUID, ByteArrayOutputStream>()
 
         @Synchronized
@@ -1026,6 +1064,7 @@ class GattLinkServer(
         private val CHAR_STATE_TRIGGER_UUID_OBJ: UUID = UUID.fromString(BleConstants.CHAR_STATE_TRIGGER_UUID)
         private val CHAR_AUTH_CHALLENGE_UUID_OBJ: UUID = UUID.fromString(BleConstants.CHAR_AUTH_CHALLENGE_UUID)
         private val CHAR_LINK_STATUS_UUID_OBJ: UUID = UUID.fromString(BleConstants.CHAR_LINK_STATUS_UUID)
+        private val CHAR_NETWORK_INFO_UUID_OBJ: UUID = UUID.fromString(BleConstants.CHAR_NETWORK_INFO_UUID)
         private val CCCD_UUID_OBJ: UUID = UUID.fromString(BleConstants.CCCD_UUID)
     }
 }

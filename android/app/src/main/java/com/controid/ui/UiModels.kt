@@ -2,6 +2,7 @@ package com.controid.ui
 
 import com.controid.clipboard.ClipboardEntry
 import com.controid.protocol.LinkStatus
+import com.controid.service.DiscoveredPcUi
 import com.controid.service.ShizukuState
 
 enum class ControidTab(val title: String) {
@@ -26,7 +27,11 @@ data class EcosystemUiState(
     val connectedClients: Int = 0,
     val tcpConnected: Boolean = false,
     val tcpAuthenticated: Boolean = false,
+    val tcpEncrypted: Boolean = false,
     val peerAddress: String? = null,
+    val localLanIp: String? = null,
+    val wifiConnected: Boolean = false,
+    val discoveredPcs: List<DiscoveredPcUi> = emptyList(),
     val pairedFingerprint: String? = null,
     val isPaired: Boolean = false,
     val streamActive: Boolean = false,
@@ -39,6 +44,10 @@ data class EcosystemUiState(
     val fallbackInputActive: Boolean = false,
     val clipboardBackgroundGranted: Boolean = false,
     val clipboardEntries: List<ClipboardEntry> = emptyList(),
+    val notificationAccessEnabled: Boolean = false,
+    val findPhoneActive: Boolean = false,
+    val fileTransferStatus: String? = null,
+    val overlayPermissionGranted: Boolean = false,
     val statusDetail: String? = null
 )
 

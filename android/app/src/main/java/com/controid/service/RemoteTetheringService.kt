@@ -172,6 +172,18 @@ class RemoteTetheringService : IRemoteTetheringService.Stub() {
         return fileSystemHandler.handleRpc(request)
     }
 
+    override fun grantOverlayPermission(packageName: String?): Int {
+        if (packageName.isNullOrBlank() || !PACKAGE_NAME_REGEX.matches(packageName)) {
+            return -1
+        }
+        if (isAppOpAllowed(packageName, "SYSTEM_ALERT_WINDOW")) {
+            return 0
+        }
+        val setOk = runAppOpsCommand("cmd", "appops", "set", packageName, "SYSTEM_ALERT_WINDOW", "allow") ||
+            runAppOpsCommand("appops", "set", packageName, "SYSTEM_ALERT_WINDOW", "allow")
+        return if (setOk && isAppOpAllowed(packageName, "SYSTEM_ALERT_WINDOW")) 0 else -1
+    }
+
     override fun destroy() {
         if (!destroyed.compareAndSet(false, true)) return
         synchronized(clipboardLock) {

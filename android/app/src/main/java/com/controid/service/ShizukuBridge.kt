@@ -269,6 +269,18 @@ class ShizukuBridge(
         }
     }
 
+    suspend fun grantOverlayPermission(
+        packageName: String = appContext.packageName
+    ): Boolean = withContext(Dispatchers.IO) {
+        val svc = awaitTetheringService(BIND_TIMEOUT_MS) ?: return@withContext false
+        try {
+            svc.grantOverlayPermission(packageName) == 0
+        } catch (_: Throwable) {
+            handleBinderFailureIfDead()
+            false
+        }
+    }
+
     fun setClipboardObserver(
         onText: (String) -> Unit,
         onStream: ((ExternalClipboardStream) -> Unit)? = null

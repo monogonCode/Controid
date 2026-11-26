@@ -2030,6 +2030,57 @@ pub fn query_media_status() -> Option<MediaStatus> {
     })
 }
 
+fn is_playerctl_playing_status(raw: &str) -> bool {
+    raw.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .any(|line| line.eq_ignore_ascii_case("playing"))
+}
+
+/// Pauses any currently playing MPRIS media player via `playerctl`.
+///
+/// Never toggles or resumes already-paused/stopped players; returns `true` only when
+/// an actively playing player was observed and `playerctl pause` succeeded.
+pub fn pause_active_media_player() -> bool {
+    if !executable_exists("playerctl") {
+        return false;
+    }
+
+    let status_out = Command::new("playerctl")
+        .args(["--all-players", "status"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .or_else(|| {
+            Command::new("playerctl")
+                .arg("status")
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+        });
+
+    let Some(out) = status_out else {
+        return false;
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if !is_playerctl_playing_status(&stdout) {
+        return false;
+    }
+
+    Command::new("playerctl")
+        .args(["--all-players", "pause"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+        || Command::new("playerctl")
+            .arg("pause")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+}
+
 fn detect_icon_themes() -> Vec<String> {
     let mut themes = Vec::new();
     let mut push_theme = |t: &str| {
@@ -2539,5 +2590,15 @@ mod tests {
         assert!(perform_system_action("workspace_switch", None, &DesktopEnv::Hyprland).is_err());
         assert!(perform_system_action("workspace_switch", Some("   "), &DesktopEnv::Hyprland).is_err());
         assert!(perform_system_action("unknown_action", None, &DesktopEnv::Hyprland).is_err());
+    }
+
+    #[test]
+    fn playerctl_playing_status_detection() {
+        assert!(is_playerctl_playing_status("Playing\n"));
+        assert!(is_playerctl_playing_status("Paused\nPlaying\n"));
+        assert!(is_playerctl_playing_status("  playing \r\n"));
+        assert!(!is_playerctl_playing_status("Paused\nStopped\n"));
+        assert!(!is_playerctl_playing_status(""));
+        assert!(!is_playerctl_playing_status("   \n  \n"));
     }
 }

@@ -1,6 +1,7 @@
 use core_protocol::{
-    CHANNEL_CLIP_DATA, CHANNEL_CLIP_META, CHANNEL_CTRL, CHANNEL_INPUT_FALLBACK,
-    CHANNEL_MEDIA_STREAM, FLAG_ABORT, FLAG_URGENT, Frame, ProtocolCodec,
+    CHANNEL_CLIP_DATA, CHANNEL_CLIP_META, CHANNEL_CONTINUITY, CHANNEL_CTRL, CHANNEL_FILE_DROP,
+    CHANNEL_INPUT_FALLBACK, CHANNEL_MEDIA_STREAM, CHANNEL_REMOTE_INPUT, FLAG_ABORT, FLAG_URGENT,
+    Frame, ProtocolCodec,
 };
 use futures::SinkExt;
 use futures::stream::SplitSink;
@@ -43,8 +44,12 @@ impl PrioritySender {
             return OutgoingPriority::High;
         }
         match frame.channel_id {
-            CHANNEL_CTRL | CHANNEL_CLIP_META | CHANNEL_INPUT_FALLBACK => OutgoingPriority::High,
-            CHANNEL_CLIP_DATA | CHANNEL_MEDIA_STREAM => OutgoingPriority::Low,
+            CHANNEL_CTRL
+            | CHANNEL_CLIP_META
+            | CHANNEL_INPUT_FALLBACK
+            | CHANNEL_REMOTE_INPUT
+            | CHANNEL_CONTINUITY => OutgoingPriority::High,
+            CHANNEL_CLIP_DATA | CHANNEL_MEDIA_STREAM | CHANNEL_FILE_DROP => OutgoingPriority::Low,
             _ => OutgoingPriority::Low,
         }
     }
@@ -165,6 +170,26 @@ mod tests {
         );
         assert_eq!(
             PrioritySender::priority_for_frame(&Frame::new(
+                CHANNEL_REMOTE_INPUT,
+                0,
+                0,
+                0,
+                BytesMut::new()
+            )),
+            OutgoingPriority::High
+        );
+        assert_eq!(
+            PrioritySender::priority_for_frame(&Frame::new(
+                CHANNEL_CONTINUITY,
+                0x4001,
+                FLAG_START | FLAG_END,
+                0,
+                BytesMut::new()
+            )),
+            OutgoingPriority::High
+        );
+        assert_eq!(
+            PrioritySender::priority_for_frame(&Frame::new(
                 CHANNEL_CLIP_DATA,
                 2,
                 0,
@@ -177,6 +202,26 @@ mod tests {
             PrioritySender::priority_for_frame(&Frame::new(
                 CHANNEL_CLIP_DATA,
                 2,
+                FLAG_ABORT,
+                0,
+                BytesMut::new()
+            )),
+            OutgoingPriority::High
+        );
+        assert_eq!(
+            PrioritySender::priority_for_frame(&Frame::new(
+                CHANNEL_FILE_DROP,
+                0x1001,
+                FLAG_START,
+                0,
+                BytesMut::new()
+            )),
+            OutgoingPriority::Low
+        );
+        assert_eq!(
+            PrioritySender::priority_for_frame(&Frame::new(
+                CHANNEL_FILE_DROP,
+                0x1001,
                 FLAG_ABORT,
                 0,
                 BytesMut::new()

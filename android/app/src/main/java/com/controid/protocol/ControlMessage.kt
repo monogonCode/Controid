@@ -96,6 +96,129 @@ sealed class ControlMessage {
         )
     }
 
+    data class AuthServerHello(
+        val serverNonce: ByteArray,
+        val serverEphemeralPubkey: ByteArray
+    ) : ControlMessage() {
+        init {
+            require(serverNonce.size == 32) { "AuthServerHello serverNonce must be 32 bytes" }
+            require(serverEphemeralPubkey.size == 65) {
+                "AuthServerHello serverEphemeralPubkey must be 65 bytes"
+            }
+            require(serverEphemeralPubkey[0] == UNCOMPRESSED_EC_POINT_PREFIX) {
+                "AuthServerHello serverEphemeralPubkey must start with 0x04"
+            }
+        }
+
+        override fun encode(): ByteArray = ByteArray(98).also { out ->
+            out[0] = ProtocolConstants.MSG_AUTH_SERVER_HELLO
+            System.arraycopy(serverNonce, 0, out, 1, 32)
+            System.arraycopy(serverEphemeralPubkey, 0, out, 33, 65)
+        }
+
+        override fun equals(other: Any?): Boolean =
+            this === other || (other is AuthServerHello &&
+                serverNonce.contentEquals(other.serverNonce) &&
+                serverEphemeralPubkey.contentEquals(other.serverEphemeralPubkey))
+
+        override fun hashCode(): Int =
+            31 * serverNonce.contentHashCode() + serverEphemeralPubkey.contentHashCode()
+    }
+
+    data class AuthClientFinish(
+        val clientNonce: ByteArray,
+        val clientEphemeralPubkey: ByteArray,
+        val clientPubkey: ByteArray,
+        val clientSignature: ByteArray
+    ) : ControlMessage() {
+        init {
+            require(clientNonce.size == 32) { "AuthClientFinish clientNonce must be 32 bytes" }
+            require(clientEphemeralPubkey.size == 65) {
+                "AuthClientFinish clientEphemeralPubkey must be 65 bytes"
+            }
+            require(clientEphemeralPubkey[0] == UNCOMPRESSED_EC_POINT_PREFIX) {
+                "AuthClientFinish clientEphemeralPubkey must start with 0x04"
+            }
+            require(clientPubkey.size == 32) { "AuthClientFinish clientPubkey must be 32 bytes" }
+            require(clientSignature.size == 64) { "AuthClientFinish clientSignature must be 64 bytes" }
+        }
+
+        override fun encode(): ByteArray = ByteArray(194).also { out ->
+            out[0] = ProtocolConstants.MSG_AUTH_CLIENT_FINISH
+            System.arraycopy(clientNonce, 0, out, 1, 32)
+            System.arraycopy(clientEphemeralPubkey, 0, out, 33, 65)
+            System.arraycopy(clientPubkey, 0, out, 98, 32)
+            System.arraycopy(clientSignature, 0, out, 130, 64)
+        }
+
+        override fun equals(other: Any?): Boolean =
+            this === other || (other is AuthClientFinish &&
+                clientNonce.contentEquals(other.clientNonce) &&
+                clientEphemeralPubkey.contentEquals(other.clientEphemeralPubkey) &&
+                clientPubkey.contentEquals(other.clientPubkey) &&
+                clientSignature.contentEquals(other.clientSignature))
+
+        override fun hashCode(): Int {
+            var result = clientNonce.contentHashCode()
+            result = 31 * result + clientEphemeralPubkey.contentHashCode()
+            result = 31 * result + clientPubkey.contentHashCode()
+            result = 31 * result + clientSignature.contentHashCode()
+            return result
+        }
+    }
+
+    data class AuthServerFinish(
+        val ok: Boolean,
+        val serverPubkey: ByteArray = ByteArray(0),
+        val serverSignature: ByteArray = ByteArray(0),
+        val serverVerifyMac: ByteArray = ByteArray(0)
+    ) : ControlMessage() {
+        init {
+            if (ok) {
+                require(serverPubkey.size == 32) {
+                    "AuthServerFinish serverPubkey must be 32 bytes when ok=true"
+                }
+                require(serverSignature.size == 64) {
+                    "AuthServerFinish serverSignature must be 64 bytes when ok=true"
+                }
+                require(serverVerifyMac.size == 32) {
+                    "AuthServerFinish serverVerifyMac must be 32 bytes when ok=true"
+                }
+            } else {
+                require(serverPubkey.isEmpty() && serverSignature.isEmpty() && serverVerifyMac.isEmpty()) {
+                    "AuthServerFinish must have empty auth fields when ok=false"
+                }
+            }
+        }
+
+        override fun encode(): ByteArray = if (!ok) {
+            byteArrayOf(ProtocolConstants.MSG_AUTH_SERVER_FINISH, ProtocolConstants.AUTH_REJECTED)
+        } else {
+            ByteArray(130).also { out ->
+                out[0] = ProtocolConstants.MSG_AUTH_SERVER_FINISH
+                out[1] = ProtocolConstants.AUTH_OK
+                System.arraycopy(serverPubkey, 0, out, 2, 32)
+                System.arraycopy(serverSignature, 0, out, 34, 64)
+                System.arraycopy(serverVerifyMac, 0, out, 98, 32)
+            }
+        }
+
+        override fun equals(other: Any?): Boolean =
+            this === other || (other is AuthServerFinish &&
+                ok == other.ok &&
+                serverPubkey.contentEquals(other.serverPubkey) &&
+                serverSignature.contentEquals(other.serverSignature) &&
+                serverVerifyMac.contentEquals(other.serverVerifyMac))
+
+        override fun hashCode(): Int {
+            var result = ok.hashCode()
+            result = 31 * result + serverPubkey.contentHashCode()
+            result = 31 * result + serverSignature.contentHashCode()
+            result = 31 * result + serverVerifyMac.contentHashCode()
+            return result
+        }
+    }
+
     data class StreamReq(
         val maxFps: Int,
         val bitrateMbps: Int,
@@ -132,6 +255,10 @@ sealed class ControlMessage {
         override fun encode(): ByteArray = byteArrayOf(ProtocolConstants.MSG_STREAM_STOPPED)
     }
 
+    data object StreamKeyframeReq : ControlMessage() {
+        override fun encode(): ByteArray = byteArrayOf(ProtocolConstants.MSG_STREAM_KEYFRAME_REQ)
+    }
+
     data class Ack(
         val streamId: Int,
         val sequenceNumber: Long
@@ -160,6 +287,8 @@ sealed class ControlMessage {
     }
 
     companion object {
+        private const val UNCOMPRESSED_EC_POINT_PREFIX: Byte = 0x04
+
         fun decode(buf: ByteArray, offset: Int = 0, length: Int = buf.size): ControlMessage {
             if (length <= 0 || offset < 0 || offset + length > buf.size) {
                 throw ProtocolException("Invalid control message buffer length: $length")
@@ -212,6 +341,64 @@ sealed class ControlMessage {
                     AuthResult(ok)
                 }
 
+                ProtocolConstants.MSG_AUTH_SERVER_HELLO -> {
+                    requireLen(length, 98, type)
+                    if (buf[offset + 33] != UNCOMPRESSED_EC_POINT_PREFIX) {
+                        throw ProtocolException(
+                            "Invalid AuthServerHello ephemeral point prefix: 0x%02x".format(
+                                buf[offset + 33].toInt() and 0xFF
+                            )
+                        )
+                    }
+                    AuthServerHello(
+                        serverNonce = buf.copyOfRange(offset + 1, offset + 33),
+                        serverEphemeralPubkey = buf.copyOfRange(offset + 33, offset + 98)
+                    )
+                }
+
+                ProtocolConstants.MSG_AUTH_CLIENT_FINISH -> {
+                    requireLen(length, 194, type)
+                    if (buf[offset + 33] != UNCOMPRESSED_EC_POINT_PREFIX) {
+                        throw ProtocolException(
+                            "Invalid AuthClientFinish ephemeral point prefix: 0x%02x".format(
+                                buf[offset + 33].toInt() and 0xFF
+                            )
+                        )
+                    }
+                    AuthClientFinish(
+                        clientNonce = buf.copyOfRange(offset + 1, offset + 33),
+                        clientEphemeralPubkey = buf.copyOfRange(offset + 33, offset + 98),
+                        clientPubkey = buf.copyOfRange(offset + 98, offset + 130),
+                        clientSignature = buf.copyOfRange(offset + 130, offset + 194)
+                    )
+                }
+
+                ProtocolConstants.MSG_AUTH_SERVER_FINISH -> {
+                    if (length < 2) {
+                        throw ProtocolException("Invalid length $length for message 0x%02x".format(type))
+                    }
+                    when (buf[offset + 1]) {
+                        ProtocolConstants.AUTH_REJECTED -> {
+                            requireLen(length, 2, type)
+                            AuthServerFinish(ok = false)
+                        }
+
+                        ProtocolConstants.AUTH_OK -> {
+                            requireLen(length, 130, type)
+                            AuthServerFinish(
+                                ok = true,
+                                serverPubkey = buf.copyOfRange(offset + 2, offset + 34),
+                                serverSignature = buf.copyOfRange(offset + 34, offset + 98),
+                                serverVerifyMac = buf.copyOfRange(offset + 98, offset + 130)
+                            )
+                        }
+
+                        else -> throw ProtocolException(
+                            "Invalid auth server finish status: ${buf[offset + 1]}"
+                        )
+                    }
+                }
+
                 ProtocolConstants.MSG_STREAM_REQ -> {
                     requireLen(length, 5, type)
                     StreamReq(
@@ -238,6 +425,11 @@ sealed class ControlMessage {
                 ProtocolConstants.MSG_STREAM_STOPPED -> {
                     requireLen(length, 1, type)
                     StreamStopped
+                }
+
+                ProtocolConstants.MSG_STREAM_KEYFRAME_REQ -> {
+                    requireLen(length, 1, type)
+                    StreamKeyframeReq
                 }
 
                 ProtocolConstants.MSG_ACK -> {
@@ -422,6 +614,14 @@ sealed class RemoteInputEvent {
 
     data class Text(val text: String) : RemoteInputEvent()
 
+    data class Pointer(
+        val action: Int,
+        val buttons: Int,
+        val xNorm: Float,
+        val yNorm: Float,
+        val vScroll: Int
+    ) : RemoteInputEvent()
+
     companion object {
         fun decode(buf: ByteArray, offset: Int = 0, length: Int = buf.size): RemoteInputEvent {
             if (length <= 0 || offset < 0 || offset + length > buf.size) {
@@ -464,6 +664,17 @@ sealed class RemoteInputEvent {
                     if (length > 1025) throw ProtocolException("REMOTE_TEXT exceeds limit: $length")
                     val text = String(buf, offset + 1, length - 1, Charsets.UTF_8)
                     Text(text)
+                }
+
+                ProtocolConstants.REMOTE_POINTER -> {
+                    if (length != 8) throw ProtocolException("Invalid REMOTE_POINTER length: $length")
+                    Pointer(
+                        action = buf[offset + 1].toInt() and 0xFF,
+                        buttons = buf[offset + 2].toInt() and 0xFF,
+                        xNorm = ((bb.getShort(offset + 3).toInt() and 0xFFFF) / 65535.0f).coerceIn(0f, 1f),
+                        yNorm = ((bb.getShort(offset + 5).toInt() and 0xFFFF) / 65535.0f).coerceIn(0f, 1f),
+                        vScroll = buf[offset + 7].toInt()
+                    )
                 }
 
                 else -> throw ProtocolException("Unknown RemoteInputEvent type: 0x%02x".format(type))

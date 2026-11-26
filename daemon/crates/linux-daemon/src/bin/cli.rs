@@ -1,10 +1,11 @@
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
-use linux_daemon::{ble, config::AppConfig, ipc};
+use linux_daemon::{ble, config::{AppConfig, expand_tilde}, discovery, ipc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fs;
 use std::io::{self, Write};
+use std::path::Path;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -64,6 +65,66 @@ enum Commands {
         #[command(subcommand)]
         command: ClipboardCommands,
     },
+    /// Open a URL on the paired Android device (Handoff)
+    Open {
+        url: String,
+        #[arg(long)]
+        title: Option<String>,
+    },
+    /// Ring or stop ringing the paired Android phone
+    FindPhone {
+        #[arg(long)]
+        stop: bool,
+        #[arg(long, default_value_t = 15)]
+        duration: u16,
+    },
+    /// Inspect and interact with mirrored Android notifications
+    Notify {
+        #[command(subcommand)]
+        command: NotifyCommands,
+    },
+    /// Control media playback and volume on Android
+    Media {
+        #[arg(value_parser = [
+            "play-pause",
+            "play_pause",
+            "next",
+            "prev",
+            "volume-up",
+            "volume_up",
+            "volume-down",
+            "volume_down",
+            "mute",
+        ])]
+        action: String,
+    },
+    /// Send one or more files to the paired Android device
+    Send {
+        #[arg(required = true)]
+        files: Vec<String>,
+    },
+    /// Type UTF-8 text on the paired Android device via remote input
+    Type { text: String },
+    /// Open or toggle the Universal Control (PC -> Phone) HUD
+    Control {
+        #[arg(long)]
+        toggle: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum NotifyCommands {
+    /// List active mirrored Android notifications
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Dismiss a notification on Android
+    Dismiss { key: String },
+    /// Reply inline to a notification on Android
+    Reply { key: String, text: String },
+    /// Trigger a notification action button on Android
+    Action { key: String, action_id: String },
 }
 
 #[derive(Subcommand)]
@@ -423,6 +484,101 @@ fn parse_discovered_devices(val: &serde_json::Value) -> Vec<(String, Option<Stri
     out
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DiscoveredLanEntry {
+    ip: String,
+    port: u16,
+    name: Option<String>,
+    paired: bool,
+}
+
+fn parse_discovered_lan_devices(val: &serde_json::Value) -> Vec<DiscoveredLanEntry> {
+    let list = if let Some(arr) = val.get("devices").and_then(|v| v.as_array()) {
+        arr
+    } else if let Some(arr) = val.as_array() {
+        arr
+    } else {
+        return Vec::new();
+    };
+
+    let mut seen_ips = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for item in list {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(ip) = obj
+            .get("ip")
+            .or_else(|| obj.get("host"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if !seen_ips.insert(ip.to_string()) {
+            continue;
+        }
+        let port = obj
+            .get("port")
+            .and_then(|v| v.as_u64())
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|&p| p > 0)
+            .unwrap_or(55777);
+        let name = obj
+            .get("name")
+            .or_else(|| obj.get("device_name"))
+            .or_else(|| obj.get("hostname"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let paired = obj.get("paired").and_then(|v| v.as_bool()).unwrap_or(false);
+        out.push(DiscoveredLanEntry {
+            ip: ip.to_string(),
+            port,
+            name,
+            paired,
+        });
+    }
+    out
+}
+
+async fn discover_lan_direct(cfg: &AppConfig, timeout_secs: u64) -> Vec<DiscoveredLanEntry> {
+    let linux_fp = AppConfig::load_or_generate_identity_key()
+        .map(|k| discovery::pubkey_fingerprint_hex(&k.public_key_bytes()))
+        .unwrap_or_default();
+    let disc_port = if cfg.network.discovery_port == 0 {
+        discovery::DEFAULT_DISCOVERY_PORT
+    } else {
+        cfg.network.discovery_port
+    };
+    let (event_tx, _event_rx) = tokio::sync::mpsc::channel(32);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (handle, join) = discovery::spawn_lan_discovery_service(
+        disc_port,
+        cfg.network.tcp_port,
+        linux_fp.clone(),
+        event_tx,
+        shutdown_rx,
+    );
+    let peers = handle.probe_once(Duration::from_secs(timeout_secs)).await;
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(1), join).await;
+
+    let mut entries: Vec<DiscoveredLanEntry> = peers
+        .into_iter()
+        .map(|p| DiscoveredLanEntry {
+            ip: p.ip,
+            port: p.port,
+            name: p.device_name,
+            paired: !linux_fp.is_empty() && p.paired_fp.as_deref() == Some(linux_fp.as_str()),
+        })
+        .collect();
+    entries.sort_by(|a, b| b.paired.cmp(&a.paired).then_with(|| a.ip.cmp(&b.ip)));
+    entries
+}
+
 fn prompt_line(prompt: &str) -> Result<String> {
     print!("{prompt}");
     io::stdout().flush()?;
@@ -431,112 +587,211 @@ fn prompt_line(prompt: &str) -> Result<String> {
     Ok(input.trim().to_owned())
 }
 
+fn prompt_optional_selection(len: usize, label: &str, allow_skip: bool) -> Result<Option<usize>> {
+    loop {
+        let prompt = if len == 1 && !allow_skip {
+            format!("Select {label} [1]: ")
+        } else if len == 1 && allow_skip {
+            format!("Select {label} [1] (or 0 to skip): ")
+        } else if allow_skip {
+            format!("Select {label} [1-{len}] (or 0 to skip): ")
+        } else {
+            format!("Select {label} [1-{len}]: ")
+        };
+        let raw = prompt_line(&prompt)?;
+        if raw.is_empty() && len == 1 {
+            return Ok(Some(0));
+        }
+        if allow_skip && (raw == "0" || raw.eq_ignore_ascii_case("s") || raw.eq_ignore_ascii_case("skip")) {
+            return Ok(None);
+        }
+        if let Ok(n) = raw.parse::<usize>()
+            && (1..=len).contains(&n)
+        {
+            return Ok(Some(n - 1));
+        }
+        println!("Invalid selection.");
+    }
+}
+
 async fn run_pair(timeout_secs: u64) -> Result<()> {
     let mut cfg = load_config_or_default();
+    let lan_timeout = timeout_secs.clamp(1, 15);
     println!(
-        "Scanning for Controid BLE devices ({}s)...",
-        timeout_secs
+        "Scanning for Controid BLE ({}s) and LAN ({}s) devices...",
+        timeout_secs, lan_timeout
     );
 
-    let devices = match ipc_call(
-        "pair.discover",
-        json!({ "timeout_secs": timeout_secs }),
-        Duration::from_secs(timeout_secs + 5),
-    )
-    .await
-    {
-        Ok(Some(val)) => parse_discovered_devices(&val),
-        Ok(None) => Vec::new(),
-        Err(_) => {
-            let sys_conn = zbus::Connection::system()
-                .await
-                .context("failed to connect to system D-Bus for BLE discovery")?;
-            ble::discover_controid_devices(&sys_conn, &cfg.device.service_uuid, timeout_secs)
-                .await?
-                .into_iter()
-                .map(|d| (d.mac, d.name, d.paired))
-                .collect()
+    let service_uuid = cfg.device.service_uuid.clone();
+    let ble_fut = async {
+        match ipc_call(
+            "pair.discover",
+            json!({ "timeout_secs": timeout_secs }),
+            Duration::from_secs(timeout_secs + 5),
+        )
+        .await
+        {
+            Ok(Some(val)) => Ok(parse_discovered_devices(&val)),
+            Ok(None) => Ok(Vec::new()),
+            Err(_) => {
+                let sys_conn = zbus::Connection::system()
+                    .await
+                    .context("failed to connect to system D-Bus for BLE discovery")?;
+                let list = ble::discover_controid_devices(&sys_conn, &service_uuid, timeout_secs)
+                    .await?;
+                Ok(list.into_iter().map(|d| (d.mac, d.name, d.paired)).collect())
+            }
         }
     };
 
-    if devices.is_empty() {
+    let lan_fut = async {
+        match ipc_call(
+            "lan.discover",
+            json!({ "timeout_secs": lan_timeout }),
+            Duration::from_secs(lan_timeout + 3),
+        )
+        .await
+        {
+            Ok(Some(val)) => parse_discovered_lan_devices(&val),
+            Ok(None) => Vec::new(),
+            Err(_) => discover_lan_direct(&cfg, lan_timeout).await,
+        }
+    };
+
+    let (ble_res, lan_devices) = tokio::join!(ble_fut, lan_fut);
+    let ble_devices = match ble_res {
+        Ok(list) => list,
+        Err(err) => {
+            if lan_devices.is_empty() {
+                return Err(err);
+            }
+            eprintln!("Warning: BLE discovery unavailable ({err}); continuing with LAN discovery.");
+            Vec::new()
+        }
+    };
+
+    if ble_devices.is_empty() && lan_devices.is_empty() {
         bail!(
-            "no Controid BLE devices found advertising {}",
+            "no Controid BLE devices ({}) or LAN peers found",
             cfg.device.service_uuid
         );
     }
 
-    println!("Discovered devices:");
-    for (idx, (mac, alias, paired)) in devices.iter().enumerate() {
-        let name = alias.as_deref().unwrap_or("(unnamed)");
-        let badge = if *paired { " [paired]" } else { "" };
-        println!("  {}. {}  {}{}", idx + 1, mac, name, badge);
+    let mut selected_ble: Option<(String, Option<String>)> = None;
+    if !ble_devices.is_empty() {
+        println!("Discovered BLE devices:");
+        for (idx, (mac, alias, paired)) in ble_devices.iter().enumerate() {
+            let name = alias.as_deref().unwrap_or("(unnamed)");
+            let badge = if *paired { " [paired]" } else { "" };
+            println!("  {}. {}  {}{}", idx + 1, mac, name, badge);
+        }
+        if let Some(idx) =
+            prompt_optional_selection(ble_devices.len(), "BLE device", !lan_devices.is_empty())?
+        {
+            let (mac, alias, _paired) = &ble_devices[idx];
+            cfg.device.mac_address = mac.clone();
+            selected_ble = Some((mac.clone(), alias.clone()));
+        }
     }
 
-    let selected_idx = loop {
-        let prompt = if devices.len() == 1 {
-            "Select device [1]: ".to_owned()
-        } else {
-            format!("Select device [1-{}]: ", devices.len())
-        };
-        let raw = prompt_line(&prompt)?;
-        if raw.is_empty() && devices.len() == 1 {
-            break 0;
+    let mut selected_lan: Option<DiscoveredLanEntry> = None;
+    if !lan_devices.is_empty() {
+        println!("Discovered LAN devices:");
+        for (idx, peer) in lan_devices.iter().enumerate() {
+            let name = peer.name.as_deref().unwrap_or("(unnamed)");
+            let badge = if peer.paired { " [paired]" } else { "" };
+            println!(
+                "  {}. {}:{}  {}{}",
+                idx + 1,
+                peer.ip,
+                peer.port,
+                name,
+                badge
+            );
         }
-        if let Ok(n) = raw.parse::<usize>()
-            && (1..=devices.len()).contains(&n)
+        if let Some(idx) =
+            prompt_optional_selection(lan_devices.len(), "LAN device", !ble_devices.is_empty())?
         {
-            break n - 1;
+            let chosen = lan_devices[idx].clone();
+            cfg.network.direct_host = chosen.ip.clone();
+            selected_lan = Some(chosen);
         }
-        println!("Invalid selection.");
-    };
+    }
 
-    let (selected_mac, selected_alias, _paired) = &devices[selected_idx];
     let existing_ssid = cfg.device.hotspot_ssid.clone();
-    let ssid = loop {
-        let prompt = if existing_ssid.is_empty() {
-            "Enter Android hotspot SSID: ".to_owned()
-        } else {
-            format!("Enter Android hotspot SSID [{existing_ssid}]: ")
-        };
-        let raw = prompt_line(&prompt)?;
-        if raw.is_empty() && !existing_ssid.is_empty() {
-            break existing_ssid;
-        }
-        if !raw.is_empty() {
-            break raw;
-        }
-        println!("Hotspot SSID cannot be empty.");
+    let ssid_prompt = if existing_ssid.is_empty() {
+        "Enter Android hotspot SSID (press Enter to skip for LAN-only): ".to_owned()
+    } else {
+        format!("Enter Android hotspot SSID [{existing_ssid}]: ")
     };
-
-    cfg.device.mac_address = selected_mac.clone();
+    let raw_ssid = prompt_line(&ssid_prompt)?;
+    let ssid = if raw_ssid.is_empty() {
+        existing_ssid
+    } else {
+        raw_ssid
+    };
     cfg.device.hotspot_ssid = ssid.clone();
-    save_config(&cfg)?;
+
+    let patch = json!({
+        "device": {
+            "mac_address": cfg.device.mac_address,
+            "hotspot_ssid": cfg.device.hotspot_ssid,
+        },
+        "network": {
+            "direct_host": cfg.network.direct_host,
+        }
+    });
+    let live_applied = match ipc_call("config.set", patch, Duration::from_secs(5)).await {
+        Ok(_) => true,
+        Err(_) => {
+            save_config(&cfg)?;
+            false
+        }
+    };
 
     println!(
-        "Paired {} ({}) with SSID '{}' -> {}",
-        selected_mac,
-        selected_alias.as_deref().unwrap_or("unnamed"),
+        "Configured BLE={}, LAN={}, SSID='{}' ({}) -> {}",
+        selected_ble
+            .as_ref()
+            .map(|(m, a)| format!("{} ({})", m, a.as_deref().unwrap_or("unnamed")))
+            .unwrap_or_else(|| if cfg.device.mac_address.is_empty() {
+                "none".to_string()
+            } else {
+                cfg.device.mac_address.clone()
+            }),
+        selected_lan
+            .as_ref()
+            .map(|p| format!("{}:{}", p.ip, p.port))
+            .unwrap_or_else(|| if cfg.network.direct_host.is_empty() {
+                "none".to_string()
+            } else {
+                cfg.network.direct_host.clone()
+            }),
         ssid,
+        if live_applied {
+            "applied live to running daemon"
+        } else {
+            "saved offline"
+        },
         AppConfig::config_path().display()
     );
     Ok(())
 }
 
-async fn run_status(as_json: bool) -> Result<()> {
-    let result = ipc_call("device.status", json!({}), Duration::from_secs(5))
-        .await?
-        .ok_or_else(|| anyhow!("empty result from device.status"))?;
-
-    if as_json {
-        println!("{}", serde_json::to_string(&result)?);
-        return Ok(());
-    }
-
+fn format_status_lines(result: &serde_json::Value) -> Vec<String> {
     let state = result
         .get("state")
         .and_then(|v| v.as_str())
         .unwrap_or("unknown");
+    let transport = result
+        .get("transport")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty());
+    let peer_ip = result
+        .get("peer_ip")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty());
+    let encrypted = result.get("encrypted").and_then(|v| v.as_bool());
     let battery = result
         .get("battery")
         .and_then(|v| v.as_u64())
@@ -555,14 +810,137 @@ async fn run_status(as_json: bool) -> Result<()> {
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    println!("State:         {state}");
-    println!(
+    let mut lines = vec![format!("State:         {state}")];
+    if let Some(t) = transport {
+        lines.push(format!("Transport:     {t}"));
+    }
+    if let Some(ip) = peer_ip {
+        lines.push(format!("Peer IP:       {ip}"));
+    }
+    if state == "connected" {
+        let enc_label = if encrypted.unwrap_or(false) {
+            "E2E (AES-256-GCM)"
+        } else {
+            "Plaintext"
+        };
+        lines.push(format!("Encryption:    {enc_label}"));
+    }
+    lines.push(format!(
         "Battery:       {}{}",
         battery,
         if charging { " (charging)" } else { "" }
-    );
-    println!("Tethering:     {tethering}");
-    println!("HID connected: {hid}");
+    ));
+    lines.push(format!("Tethering:     {tethering}"));
+    lines.push(format!("HID connected: {hid}"));
+    lines
+}
+
+fn normalize_media_action(raw: &str) -> Result<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "play-pause" | "play_pause" => Ok("play_pause"),
+        "next" => Ok("next"),
+        "prev" => Ok("prev"),
+        "volume-up" | "volume_up" => Ok("volume_up"),
+        "volume-down" | "volume_down" => Ok("volume_down"),
+        "mute" => Ok("mute"),
+        other => bail!("invalid phone media action '{other}'"),
+    }
+}
+
+fn format_notifications_lines(val: &serde_json::Value) -> Vec<String> {
+    let Some(items) = val.get("notifications").and_then(|v| v.as_array()) else {
+        return vec!["No active notifications.".to_string()];
+    };
+    if items.is_empty() {
+        return vec!["No active notifications.".to_string()];
+    }
+
+    let mut lines = Vec::with_capacity(items.len());
+    for item in items {
+        let key = item.get("key").and_then(|v| v.as_str()).unwrap_or("");
+        let app = item
+            .get("app_name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| item.get("package").and_then(|v| v.as_str()))
+            .unwrap_or("Android");
+        let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("");
+        let text = item.get("text").and_then(|v| v.as_str()).unwrap_or("");
+        let mut flags = Vec::new();
+        if item.get("can_reply").and_then(|v| v.as_bool()).unwrap_or(false) {
+            flags.push("reply");
+        }
+        if let Some(actions) = item.get("actions").and_then(|v| v.as_array())
+            && !actions.is_empty()
+        {
+            let labels: Vec<&str> = actions
+                .iter()
+                .filter_map(|a| a.get("id").and_then(|v| v.as_str()))
+                .collect();
+            if !labels.is_empty() {
+                lines.push(format!(
+                    "[{app}] {title}: {text} (key={key}, actions=[{}]{})",
+                    labels.join(","),
+                    if flags.is_empty() { "" } else { ", reply" }
+                ));
+                continue;
+            }
+        }
+        if flags.is_empty() {
+            lines.push(format!("[{app}] {title}: {text} (key={key})"));
+        } else {
+            lines.push(format!("[{app}] {title}: {text} (key={key}, reply)"));
+        }
+    }
+    lines
+}
+
+fn resolve_cli_send_path_with_cwd(raw: &str, cwd: &Path) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("file path cannot be empty");
+    }
+    let abs = if trimmed == "~" || trimmed.starts_with("~/") {
+        expand_tilde(trimmed)
+    } else {
+        let p = Path::new(trimmed);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            cwd.join(p)
+        }
+    };
+    let resolved = fs::canonicalize(&abs).unwrap_or(abs);
+    Ok(resolved.to_string_lossy().into_owned())
+}
+
+fn resolve_cli_send_path(raw: &str) -> Result<String> {
+    let cwd = std::env::current_dir().context("failed to determine current working directory")?;
+    resolve_cli_send_path_with_cwd(raw, &cwd)
+}
+
+fn print_ipc_result(res: Option<serde_json::Value>) -> Result<()> {
+    if let Some(v) = res {
+        println!("{}", serde_json::to_string(&v)?);
+    } else {
+        println!("ok");
+    }
+    Ok(())
+}
+
+async fn run_status(as_json: bool) -> Result<()> {
+    let result = ipc_call("device.status", json!({}), Duration::from_secs(5))
+        .await?
+        .ok_or_else(|| anyhow!("empty result from device.status"))?;
+
+    if as_json {
+        println!("{}", serde_json::to_string(&result)?);
+        return Ok(());
+    }
+
+    for line in format_status_lines(&result) {
+        println!("{line}");
+    }
     Ok(())
 }
 
@@ -755,15 +1133,152 @@ async fn main() -> Result<()> {
                     Duration::from_secs(10),
                 )
                 .await?;
-                if let Some(v) = res {
-                    println!("{}", serde_json::to_string(&v)?);
+                print_ipc_result(res)
+            }
+        },
+        Commands::Open { url, title } => {
+            let res = ipc_call(
+                "handoff.open",
+                json!({ "url": url, "title": title }),
+                Duration::from_secs(10),
+            )
+            .await?;
+            print_ipc_result(res)
+        }
+        Commands::FindPhone { stop, duration } => {
+            let res = ipc_call(
+                "device.find_phone",
+                json!({ "active": !stop, "duration_secs": duration }),
+                Duration::from_secs(10),
+            )
+            .await?;
+            print_ipc_result(res)
+        }
+        Commands::Notify { command } => match command {
+            NotifyCommands::List { json: as_json } => {
+                let res = ipc_call("notifications.list", json!({}), Duration::from_secs(5))
+                    .await?
+                    .ok_or_else(|| anyhow!("empty result from notifications.list"))?;
+                if as_json {
+                    println!("{}", serde_json::to_string(&res)?);
                 } else {
-                    println!("ok");
+                    for line in format_notifications_lines(&res) {
+                        println!("{line}");
+                    }
                 }
                 Ok(())
             }
+            NotifyCommands::Dismiss { key } => {
+                let res = ipc_call(
+                    "notifications.dismiss",
+                    json!({ "key": key }),
+                    Duration::from_secs(10),
+                )
+                .await?;
+                print_ipc_result(res)
+            }
+            NotifyCommands::Reply { key, text } => {
+                let res = ipc_call(
+                    "notifications.reply",
+                    json!({ "key": key, "text": text }),
+                    Duration::from_secs(10),
+                )
+                .await?;
+                print_ipc_result(res)
+            }
+            NotifyCommands::Action { key, action_id } => {
+                let res = ipc_call(
+                    "notifications.action",
+                    json!({ "key": key, "action_id": action_id }),
+                    Duration::from_secs(10),
+                )
+                .await?;
+                print_ipc_result(res)
+            }
         },
+        Commands::Media { action } => {
+            let normalized = normalize_media_action(&action)?;
+            let res = ipc_call(
+                "phone.media_control",
+                json!({ "action": normalized }),
+                Duration::from_secs(10),
+            )
+            .await?;
+            print_ipc_result(res)
+        }
+        Commands::Send { files } => {
+            for raw_file in files {
+                let path = resolve_cli_send_path(&raw_file)?;
+                let res = ipc_call(
+                    "file.send",
+                    json!({ "path": path }),
+                    Duration::from_secs(15),
+                )
+                .await?;
+                print_ipc_result(res)?;
+            }
+            Ok(())
+        }
+        Commands::Type { text } => {
+            if text.is_empty() {
+                bail!("text cannot be empty");
+            }
+            let res = ipc_call(
+                "remote.type",
+                json!({ "text": text }),
+                Duration::from_secs(10),
+            )
+            .await?;
+            print_ipc_result(res)
+        }
+        Commands::Control { toggle } => spawn_control_hud(toggle),
     }
+}
+
+fn control_hud_args(toggle: bool) -> Vec<&'static str> {
+    if toggle {
+        vec!["--control", "--toggle"]
+    } else {
+        vec!["--control"]
+    }
+}
+
+fn spawn_control_hud(toggle: bool) -> Result<()> {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("controid-gui"));
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        candidates.push(Path::new(&home).join(".local/bin/controid-gui"));
+    }
+    candidates.push(std::path::PathBuf::from("controid-gui"));
+
+    let args = control_hud_args(toggle);
+    let mut last_err = None;
+    for bin in candidates {
+        match std::process::Command::new(&bin)
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(_child) => return Ok(()),
+            Err(err) => last_err = Some(err),
+        }
+    }
+
+    Err(anyhow!(
+        "failed to launch controid-gui {}: {}",
+        args.join(" "),
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "not found".to_owned())
+    ))
 }
 
 #[cfg(test)]
@@ -819,5 +1334,175 @@ mod tests {
                 ("11:22:33:44:55:66".to_owned(), None, false)
             ]
         );
+    }
+
+    #[test]
+    fn parse_discovered_lan_devices_dedups_and_extracts_fields() {
+        let payload = json!({
+            "devices": [
+                {"ip": "192.168.1.45", "port": 55777, "name": "Pixel 9", "paired": true},
+                {"host": "192.168.1.45", "device_name": "Duplicate"},
+                {"host": "192.168.1.90", "device_name": "Moto", "port": 0}
+            ]
+        });
+        let parsed = parse_discovered_lan_devices(&payload);
+        assert_eq!(
+            parsed,
+            vec![
+                DiscoveredLanEntry {
+                    ip: "192.168.1.45".to_string(),
+                    port: 55777,
+                    name: Some("Pixel 9".to_string()),
+                    paired: true,
+                },
+                DiscoveredLanEntry {
+                    ip: "192.168.1.90".to_string(),
+                    port: 55777,
+                    name: Some("Moto".to_string()),
+                    paired: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn status_formatting_displays_encryption_when_connected() {
+        let enc_lines = format_status_lines(&json!({
+            "state": "connected",
+            "transport": "lan",
+            "peer_ip": "192.168.1.45",
+            "encrypted": true,
+            "battery": 85,
+            "charging": false,
+            "tethering": false,
+            "hid_connected": true,
+        }));
+        assert!(enc_lines.iter().any(|l| l == "Encryption:    E2E (AES-256-GCM)"));
+
+        let plain_lines = format_status_lines(&json!({
+            "state": "connected",
+            "transport": "lan",
+            "peer_ip": "192.168.1.45",
+            "encrypted": false,
+            "battery": 85,
+            "charging": false,
+            "tethering": false,
+            "hid_connected": false,
+        }));
+        assert!(plain_lines.iter().any(|l| l == "Encryption:    Plaintext"));
+
+        let idle_lines = format_status_lines(&json!({
+            "state": "idle",
+            "transport": "none",
+            "peer_ip": null,
+            "encrypted": false,
+        }));
+        assert!(!idle_lines.iter().any(|l| l.starts_with("Encryption:")));
+    }
+
+    #[test]
+    fn continuity_cli_parsing_and_formatting() {
+        assert_eq!(normalize_media_action("play-pause").unwrap(), "play_pause");
+        assert_eq!(normalize_media_action("play_pause").unwrap(), "play_pause");
+        assert_eq!(normalize_media_action("volume-up").unwrap(), "volume_up");
+        assert_eq!(normalize_media_action("volume-down").unwrap(), "volume_down");
+        assert_eq!(normalize_media_action("next").unwrap(), "next");
+        assert_eq!(normalize_media_action("prev").unwrap(), "prev");
+        assert_eq!(normalize_media_action("mute").unwrap(), "mute");
+        assert!(normalize_media_action("stop").is_err());
+
+        assert!(Cli::try_parse_from(["controid", "open", "https://example.com", "--title", "Docs"]).is_ok());
+        assert!(Cli::try_parse_from(["controid", "find-phone", "--stop", "--duration", "20"]).is_ok());
+        assert!(Cli::try_parse_from(["controid", "notify", "list", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["controid", "notify", "dismiss", "k1"]).is_ok());
+        assert!(Cli::try_parse_from(["controid", "notify", "reply", "k1", "hi"]).is_ok());
+        assert!(Cli::try_parse_from(["controid", "notify", "action", "k1", "0"]).is_ok());
+        assert!(Cli::try_parse_from(["controid", "media", "play-pause"]).is_ok());
+        assert!(Cli::try_parse_from(["controid", "media", "play_pause"]).is_ok());
+        assert!(Cli::try_parse_from(["controid", "media", "invalid"]).is_err());
+
+        let empty_lines = format_notifications_lines(&json!({ "notifications": [] }));
+        assert_eq!(empty_lines, vec!["No active notifications."]);
+
+        let lines = format_notifications_lines(&json!({
+            "notifications": [{
+                "key": "0|com.whatsapp|1|null|100",
+                "package": "com.whatsapp",
+                "app_name": "WhatsApp",
+                "title": "Ana",
+                "text": "Hola",
+                "can_reply": true,
+                "actions": [{"id": "0", "label": "Marcar"}]
+            }]
+        }));
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("[WhatsApp] Ana: Hola"));
+        assert!(lines[0].contains("actions=[0]"));
+        assert!(lines[0].contains("reply"));
+    }
+
+    #[test]
+    fn send_and_type_cli_parsing_and_path_resolution() {
+        let parsed_send =
+            Cli::try_parse_from(["controid", "send", "photo.jpg", "./docs/a.pdf"]).unwrap();
+        match parsed_send.command {
+            Commands::Send { files } => assert_eq!(files, vec!["photo.jpg", "./docs/a.pdf"]),
+            _ => panic!("expected Commands::Send"),
+        }
+        assert!(Cli::try_parse_from(["controid", "send"]).is_err());
+
+        let parsed_type = Cli::try_parse_from(["controid", "type", "Hola Android!"]).unwrap();
+        match parsed_type.command {
+            Commands::Type { text } => assert_eq!(text, "Hola Android!"),
+            _ => panic!("expected Commands::Type"),
+        }
+        assert!(Cli::try_parse_from(["controid", "type"]).is_err());
+
+        assert!(resolve_cli_send_path("   ").is_err());
+
+        let base = std::env::temp_dir().join(format!(
+            "controid-cli-path-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sub = base.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let file = base.join("target.txt");
+        std::fs::write(&file, b"ok").unwrap();
+
+        let resolved = resolve_cli_send_path_with_cwd("../target.txt", &sub).unwrap();
+        assert_eq!(
+            Path::new(&resolved),
+            std::fs::canonicalize(&file).unwrap().as_path()
+        );
+
+        let missing_rel = resolve_cli_send_path_with_cwd("missing.bin", &sub).unwrap();
+        assert_eq!(Path::new(&missing_rel), sub.join("missing.bin").as_path());
+
+        let tilde_path = resolve_cli_send_path_with_cwd("~/Downloads/test.bin", &sub).unwrap();
+        assert!(!tilde_path.starts_with(&*sub.to_string_lossy()));
+        assert!(tilde_path.ends_with("Downloads/test.bin"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn control_cli_parsing_and_hud_args() {
+        let parsed = Cli::try_parse_from(["controid", "control"]).unwrap();
+        match parsed.command {
+            Commands::Control { toggle } => assert!(!toggle),
+            _ => panic!("expected Commands::Control"),
+        }
+
+        let parsed_toggle = Cli::try_parse_from(["controid", "control", "--toggle"]).unwrap();
+        match parsed_toggle.command {
+            Commands::Control { toggle } => assert!(toggle),
+            _ => panic!("expected Commands::Control"),
+        }
+
+        assert_eq!(control_hud_args(false), vec!["--control"]);
+        assert_eq!(control_hud_args(true), vec!["--control", "--toggle"]);
     }
 }

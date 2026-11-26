@@ -15,6 +15,7 @@ import com.controid.service.IRemoteStreamService
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -49,7 +50,13 @@ class ScreenCaptureController(
     private val stoppedSent = AtomicBoolean(true)
     private val inputConsumerStarted = AtomicBoolean(false)
     private val pendingInputCount = AtomicInteger(0)
+    private val lastKeyframeRequestNs =
+        AtomicLong(System.nanoTime() - KEYFRAME_REQUEST_MIN_INTERVAL_NS)
     private val remoteInputChannel = Channel<RemoteInputEvent>(capacity = REMOTE_INPUT_QUEUE_CAPACITY)
+    private val pointerOverlay = PointerOverlayController(context)
+
+    @Volatile
+    private var activeCodecMime: String = MediaFormat.MIMETYPE_VIDEO_AVC
 
     private val _status = MutableStateFlow(StreamStatus())
     val status: StateFlow<StreamStatus> = _status.asStateFlow()
@@ -58,9 +65,13 @@ class ScreenCaptureController(
         serviceRef.set(service)
         if (service == null) {
             cancelPipeReader()
+            hidePointerOverlay()
+            activeCodecMime = MediaFormat.MIMETYPE_VIDEO_AVC
             _status.value = StreamStatus()
         }
     }
+
+    fun hidePointerOverlay() = pointerOverlay.hide()
 
     fun handleRemoteInputFrame(frame: Frame, multiplexer: Multiplexer) {
         try {
@@ -70,9 +81,12 @@ class ScreenCaptureController(
             }.getOrNull() ?: return
             if (serviceRef.get() == null) return
             ensureInputConsumer()
-            if (event is RemoteInputEvent.Touch &&
-                (event.action and MotionEvent.ACTION_MASK) == MotionEvent.ACTION_MOVE &&
-                pendingInputCount.get() >= REMOTE_INPUT_MOVE_SOFT_LIMIT
+            if ((event is RemoteInputEvent.Touch &&
+                    (event.action and MotionEvent.ACTION_MASK) == MotionEvent.ACTION_MOVE &&
+                    pendingInputCount.get() >= REMOTE_INPUT_MOVE_SOFT_LIMIT) ||
+                (event is RemoteInputEvent.Pointer &&
+                    event.action == 0 &&
+                    pendingInputCount.get() >= REMOTE_INPUT_MOVE_SOFT_LIMIT)
             ) {
                 return
             }
@@ -115,6 +129,22 @@ class ScreenCaptureController(
                         )
 
                         is RemoteInputEvent.Text -> service.injectText(event.text)
+
+                        is RemoteInputEvent.Pointer -> {
+                            pointerOverlay.onPointerEvent(
+                                event.action,
+                                event.buttons,
+                                event.xNorm,
+                                event.yNorm
+                            )
+                            service.injectPointer(
+                                event.action,
+                                event.buttons,
+                                event.xNorm,
+                                event.yNorm,
+                                event.vScroll
+                            )
+                        }
                     }
                 }
             }
@@ -141,7 +171,33 @@ class ScreenCaptureController(
                 }
             }
 
+            is ControlMessage.StreamKeyframeReq -> {
+                notifyHeartbeat()
+                requestKeyFrameThrottled()
+            }
+
             else -> Unit
+        }
+    }
+
+    fun requestKeyFrameThrottled() {
+        val service = serviceRef.get() ?: return
+        val now = System.nanoTime()
+        while (true) {
+            val prev = lastKeyframeRequestNs.get()
+            if ((now - prev) < KEYFRAME_REQUEST_MIN_INTERVAL_NS) {
+                return
+            }
+            if (lastKeyframeRequestNs.compareAndSet(prev, now)) {
+                break
+            }
+        }
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            runCatching { service.requestKeyFrame() }
+        } else {
+            scope.launch(Dispatchers.IO) {
+                runCatching { service.requestKeyFrame() }
+            }
         }
     }
 
@@ -186,6 +242,8 @@ class ScreenCaptureController(
             ProtocolConstants.CODEC_H265 -> MediaFormat.MIMETYPE_VIDEO_HEVC
             else -> MediaFormat.MIMETYPE_VIDEO_AVC
         }
+        activeCodecMime = codecMime
+        lastKeyframeRequestNs.set(System.nanoTime() - KEYFRAME_REQUEST_MIN_INTERVAL_NS)
 
         val pipe = withContext(Dispatchers.IO) { ParcelFileDescriptor.createPipe() }
         val readPipe = pipe[0]
@@ -271,19 +329,22 @@ class ScreenCaptureController(
         }
 
         val job = scope.launch(Dispatchers.IO) {
-            pumpPipeToMultiplexer(readPipe, multiplexer)
+            pumpPipeToMultiplexer(readPipe, multiplexer, codecMime)
         }
         activePipeJobRef.set(job)
     }
 
     private suspend fun pumpPipeToMultiplexer(
         readPipe: ParcelFileDescriptor,
-        multiplexer: Multiplexer
+        multiplexer: Multiplexer,
+        codecMime: String
     ) {
         val streamId = nextStreamId()
         var seq = 0
         var started = false
         var failed = false
+        var awaitingRecoveryKeyframe = false
+        val isHevc = codecMime.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true)
         val buffer = ByteArray(ProtocolConstants.MAX_PAYLOAD_SIZE)
 
         try {
@@ -293,23 +354,35 @@ class ScreenCaptureController(
                     if (read < 0) break
                     if (read == 0) continue
 
-                    val payload = buffer.copyOf(read)
-                    val flags = if (!started) {
-                        started = true
-                        ProtocolConstants.FLAG_START
+                    val payload = if (awaitingRecoveryKeyframe) {
+                        val syncOffset = findAnnexBSyncOffset(buffer, read, isHevc)
+                        if (syncOffset < 0) {
+                            requestKeyFrameThrottled()
+                            continue
+                        }
+                        buffer.copyOfRange(syncOffset, read)
                     } else {
-                        0.toShort()
+                        buffer.copyOf(read)
                     }
-                    multiplexer.sendFrame(
-                        Frame(
-                            channelId = ProtocolConstants.CHANNEL_MEDIA_STREAM,
-                            streamId = streamId,
-                            flags = flags,
-                            sequenceNumber = seq++,
-                            payload = payload
-                        ),
-                        highPriority = false
+
+                    val flags = if (!started) ProtocolConstants.FLAG_START else 0.toShort()
+                    val frame = Frame(
+                        channelId = ProtocolConstants.CHANNEL_MEDIA_STREAM,
+                        streamId = streamId,
+                        flags = flags,
+                        sequenceNumber = seq,
+                        payload = payload
                     )
+                    if (multiplexer.trySendMedia(frame)) {
+                        if (!started) {
+                            started = true
+                        }
+                        seq++
+                        awaitingRecoveryKeyframe = false
+                    } else {
+                        awaitingRecoveryKeyframe = true
+                        requestKeyFrameThrottled()
+                    }
                 }
             }
         } catch (_: CancellationException) {
@@ -351,6 +424,49 @@ class ScreenCaptureController(
         }
     }
 
+    private fun findAnnexBSyncOffset(data: ByteArray, length: Int, isHevc: Boolean): Int {
+        var i = 0
+        while (i <= length - 4) {
+            val scLen = when {
+                data[i] == 0.toByte() &&
+                    data[i + 1] == 0.toByte() &&
+                    data[i + 2] == 0.toByte() &&
+                    data[i + 3] == 1.toByte() -> 4
+
+                data[i] == 0.toByte() &&
+                    data[i + 1] == 0.toByte() &&
+                    data[i + 2] == 1.toByte() -> 3
+
+                else -> 0
+            }
+            if (scLen > 0) {
+                val nalOffset = i + scLen
+                if (nalOffset < length) {
+                    val nalHeader = data[nalOffset].toInt() and 0xFF
+                    val isSyncOrConfig = if (isHevc) {
+                        val nalType = (nalHeader ushr 1) and 0x3F
+                        nalType == 19 ||
+                            nalType == 20 ||
+                            nalType == 21 ||
+                            nalType == 32 ||
+                            nalType == 33 ||
+                            nalType == 34
+                    } else {
+                        val nalType = nalHeader and 0x1F
+                        nalType == 5 || nalType == 7 || nalType == 8
+                    }
+                    if (isSyncOrConfig) {
+                        return i
+                    }
+                }
+                i += scLen
+            } else {
+                i++
+            }
+        }
+        return -1
+    }
+
     private fun cancelPipeReader() {
         activePipeJobRef.getAndSet(null)?.cancel()
         activeReadPipeRef.getAndSet(null)?.let { pipe ->
@@ -371,5 +487,6 @@ class ScreenCaptureController(
     companion object {
         private const val REMOTE_INPUT_QUEUE_CAPACITY = 256
         private const val REMOTE_INPUT_MOVE_SOFT_LIMIT = 192
+        private const val KEYFRAME_REQUEST_MIN_INTERVAL_NS = 250_000_000L
     }
 }

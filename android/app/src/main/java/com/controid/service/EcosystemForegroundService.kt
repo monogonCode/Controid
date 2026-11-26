@@ -12,31 +12,41 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.net.Uri
 import android.os.BatteryManager
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
+import android.provider.Settings
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.IntentCompat
 import com.controid.MainActivity
 import com.controid.R
 import com.controid.ble.GattLinkServer
 import com.controid.clipboard.ClipboardEntry
 import com.controid.clipboard.ClipboardSyncManager
+import com.controid.continuity.ContinuityController
+import com.controid.continuity.FileDropController
 import com.controid.dock.DockController
 import com.controid.files.FileRpcController
 import com.controid.hid.BluetoothHidController
+import com.controid.net.LanDiscoveryAgent
 import com.controid.protocol.AuthManager
 import com.controid.protocol.ControlMessage
+import com.controid.protocol.EphemeralP256KeyPair
 import com.controid.protocol.Frame
 import com.controid.protocol.LinkStatus
 import com.controid.protocol.Multiplexer
 import com.controid.protocol.MultiplexerListener
 import com.controid.protocol.ProtocolCodec
 import com.controid.protocol.ProtocolConstants
+import com.controid.protocol.SessionCipher
+import com.controid.protocol.SessionCrypto
 import com.controid.stream.ScreenCaptureController
 import java.io.IOException
+import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -71,12 +81,15 @@ class EcosystemForegroundService : Service() {
 
     private lateinit var authManager: AuthManager
     private lateinit var shizukuBridge: ShizukuBridge
+    private lateinit var lanDiscoveryAgent: LanDiscoveryAgent
     private lateinit var gattLinkServer: GattLinkServer
     private lateinit var hidController: BluetoothHidController
     private lateinit var clipboardSyncManager: ClipboardSyncManager
     private lateinit var screenCaptureController: ScreenCaptureController
     private lateinit var fileRpcController: FileRpcController
     private lateinit var dockController: DockController
+    private lateinit var continuityController: ContinuityController
+    private lateinit var fileDropController: FileDropController
 
     @Volatile
     private var activeMultiplexer: Multiplexer? = null
@@ -115,6 +128,12 @@ class EcosystemForegroundService : Service() {
             gattLinkServer.requestStopHotspot()
         }
 
+        override fun discoverAndConnectPc() {
+            if (::lanDiscoveryAgent.isInitialized) {
+                lanDiscoveryAgent.triggerDiscoveryAndConnect()
+            }
+        }
+
         override fun clearPairing() {
             serviceScope.launch(Dispatchers.IO) {
                 authManager.clearPairedPublicKey()
@@ -125,6 +144,7 @@ class EcosystemForegroundService : Service() {
                         pairedKeyFingerprint = null,
                         tcpConnected = false,
                         tcpAuthenticated = false,
+                        tcpEncrypted = false,
                         peerAddress = null,
                         hidFallbackActive = false
                     )
@@ -203,6 +223,45 @@ class EcosystemForegroundService : Service() {
                 dockController.sendSystemAction(action, value)
             }
         }
+
+        override fun stopFindPhone() {
+            if (::continuityController.isInitialized) {
+                continuityController.stopFindPhone()
+            }
+        }
+
+        override fun sendHandoffUrl(url: String, title: String?): Boolean {
+            return if (::continuityController.isInitialized) {
+                continuityController.sendHandoffUrl(url, title)
+            } else {
+                false
+            }
+        }
+
+        override fun refreshNotificationAccess() {
+            if (::continuityController.isInitialized) {
+                continuityController.refreshNotificationAccess()
+            }
+        }
+
+        override fun refreshOverlayPermission() {
+            val granted = Settings.canDrawOverlays(applicationContext)
+            EcosystemStateHub.update { it.copy(overlayPermissionGranted = granted) }
+        }
+
+        override fun sendSharedTextToClipboard(text: String) {
+            if (::clipboardSyncManager.isInitialized && text.isNotBlank()) {
+                serviceScope.launch(Dispatchers.IO) {
+                    clipboardSyncManager.onExternalClipboardText(text)
+                }
+            }
+        }
+
+        override fun sendFileUris(uris: List<Uri>) {
+            if (::fileDropController.isInitialized && uris.isNotEmpty()) {
+                fileDropController.sendFileUris(uris)
+            }
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder = localBinder
@@ -218,6 +277,37 @@ class EcosystemForegroundService : Service() {
 
         authManager = AuthManager(applicationContext)
         shizukuBridge = ShizukuBridge(applicationContext, serviceScope)
+        lanDiscoveryAgent = LanDiscoveryAgent(
+            context = applicationContext,
+            scope = serviceScope,
+            tcpPort = ProtocolConstants.DEFAULT_PORT,
+            pairedPublicKeyProvider = { runCatching { authManager.loadPairedPublicKey() }.getOrNull() },
+            hotspotActiveProvider = { EcosystemStateHub.snapshot.value.tetheringStatus == LinkStatus.ACTIVE },
+            hotspotSsidProvider = { EcosystemStateHub.snapshot.value.hotspotSsid },
+            onLocalNetworkChanged = { netSnap ->
+                EcosystemStateHub.update {
+                    it.copy(
+                        localLanIp = netSnap.lanIp,
+                        wifiConnected = netSnap.wifiConnected
+                    )
+                }
+                refreshNotification()
+            },
+            onDiscoveredPcsChanged = { pcs ->
+                EcosystemStateHub.update { snap ->
+                    snap.copy(
+                        discoveredPcs = pcs.map { pc ->
+                            DiscoveredPcUi(
+                                ip = pc.ip,
+                                port = pc.port,
+                                name = pc.name,
+                                pubkeyFp = pc.pubkeyFp
+                            )
+                        }
+                    )
+                }
+            }
+        )
         gattLinkServer = GattLinkServer(
             context = applicationContext,
             authManager = authManager,
@@ -230,7 +320,8 @@ class EcosystemForegroundService : Service() {
                 EcosystemStateHub.update {
                     it.copy(pairedKeyFingerprint = EcosystemStateHub.formatPublicKeyFingerprint(pubkey))
                 }
-            }
+            },
+            networkInfoProvider = { lanDiscoveryAgent.buildNetworkInfoJson() }
         )
         hidController = BluetoothHidController(applicationContext) { activeMultiplexer }
         clipboardSyncManager = ClipboardSyncManager(
@@ -261,9 +352,17 @@ class EcosystemForegroundService : Service() {
         screenCaptureController = ScreenCaptureController(applicationContext, serviceScope)
         fileRpcController = FileRpcController(shizukuBridge, serviceScope)
         dockController = DockController(applicationContext, serviceScope) { activeMultiplexer }
+        continuityController = ContinuityController(applicationContext, serviceScope) { activeMultiplexer }
+        fileDropController = FileDropController(applicationContext, serviceScope) { activeMultiplexer }
 
         EcosystemStateHub.registerCommands(commandsHandler)
-        EcosystemStateHub.update { it.copy(serviceRunning = true, lastError = null) }
+        EcosystemStateHub.update {
+            it.copy(
+                serviceRunning = true,
+                overlayPermissionGranted = Settings.canDrawOverlays(applicationContext),
+                lastError = null
+            )
+        }
 
         serviceScope.launch(Dispatchers.IO) {
             val pairedFp = runCatching {
@@ -276,9 +375,11 @@ class EcosystemForegroundService : Service() {
         registerBatteryMonitor()
 
         shizukuBridge.start()
+        lanDiscoveryAgent.start()
         gattLinkServer.start()
         hidController.start()
         clipboardSyncManager.start()
+        continuityController.start()
 
         serviceScope.launch(Dispatchers.IO) { runTcpServerLoop() }
         serviceScope.launch(Dispatchers.IO) { runStatusBroadcastLoop() }
@@ -302,9 +403,63 @@ class EcosystemForegroundService : Service() {
             ACTION_REFRESH_PERMISSIONS -> {
                 if (::gattLinkServer.isInitialized) gattLinkServer.refreshPermissionsAndRestart()
                 if (::hidController.isInitialized) hidController.refreshPermissionsAndInit()
+                if (::continuityController.isInitialized) continuityController.refreshNotificationAccess()
+                val overlayGranted = Settings.canDrawOverlays(applicationContext)
+                EcosystemStateHub.update { it.copy(overlayPermissionGranted = overlayGranted) }
+            }
+
+            ACTION_STOP_FIND_PHONE -> {
+                if (::continuityController.isInitialized) {
+                    continuityController.stopFindPhone()
+                }
+            }
+
+            ACTION_SEND_HANDOFF_URL -> {
+                val url = intent.getStringExtra(EXTRA_HANDOFF_URL)
+                val title = intent.getStringExtra(EXTRA_HANDOFF_TITLE)
+                if (!url.isNullOrBlank() && ::continuityController.isInitialized) {
+                    val sent = continuityController.sendHandoffUrl(url, title)
+                    if (!sent && !EcosystemStateHub.snapshot.value.tcpAuthenticated) {
+                        EcosystemStateHub.setError("No se pudo enviar enlace: PC no conectado")
+                    }
+                }
+            }
+
+            ACTION_SEND_SHARED_TEXT -> {
+                val sharedText = intent.getStringExtra(EXTRA_SHARED_TEXT)
+                if (!sharedText.isNullOrBlank() && ::clipboardSyncManager.isInitialized) {
+                    serviceScope.launch(Dispatchers.IO) {
+                        clipboardSyncManager.onExternalClipboardText(sharedText)
+                    }
+                }
+            }
+
+            ACTION_SEND_FILE_URIS -> {
+                val extraUris = IntentCompat.getParcelableArrayListExtra(
+                    intent,
+                    EXTRA_FILE_URIS,
+                    Uri::class.java
+                )?.filterNotNull().orEmpty()
+                val uris = if (extraUris.isNotEmpty()) {
+                    extraUris
+                } else {
+                    extractClipUris(intent)
+                }
+                if (uris.isNotEmpty() && ::fileDropController.isInitialized) {
+                    fileDropController.sendFileUris(uris)
+                }
             }
         }
         return START_STICKY
+    }
+
+    private fun extractClipUris(intent: Intent): List<Uri> {
+        val clip = intent.clipData ?: return emptyList()
+        val result = ArrayList<Uri>(clip.itemCount)
+        for (i in 0 until clip.itemCount) {
+            clip.getItemAt(i)?.uri?.let { result.add(it) }
+        }
+        return result
     }
 
     override fun onDestroy() {
@@ -317,10 +472,15 @@ class EcosystemForegroundService : Service() {
                 bleActive = false,
                 tcpConnected = false,
                 tcpAuthenticated = false,
+                tcpEncrypted = false,
                 hidConnected = false,
                 hidFallbackActive = false,
                 isStreaming = false,
-                peerAddress = null
+                findPhoneActive = false,
+                peerAddress = null,
+                localLanIp = null,
+                wifiConnected = false,
+                discoveredPcs = emptyList()
             )
         }
 
@@ -342,9 +502,13 @@ class EcosystemForegroundService : Service() {
                     }
                 }
             }
+            runCatching { screenCaptureController.hidePointerOverlay() }
         }
+        if (::continuityController.isInitialized) runCatching { continuityController.stop() }
+        if (::fileDropController.isInitialized) runCatching { fileDropController.reset() }
         if (::clipboardSyncManager.isInitialized) runCatching { clipboardSyncManager.stop() }
         if (::gattLinkServer.isInitialized) runCatching { gattLinkServer.stop() }
+        if (::lanDiscoveryAgent.isInitialized) runCatching { lanDiscoveryAgent.stop() }
         if (::hidController.isInitialized) runCatching { hidController.stop() }
         if (::shizukuBridge.isInitialized) runCatching { shizukuBridge.stop() }
 
@@ -358,6 +522,7 @@ class EcosystemForegroundService : Service() {
                 EcosystemStateHub.update { it.copy(shizukuState = st) }
                 if (st == ShizukuState.READY) {
                     grantClipboardBackgroundAndPublish()
+                    grantOverlayPermissionAndPublish()
                 }
                 refreshNotification()
             }
@@ -391,6 +556,9 @@ class EcosystemForegroundService : Service() {
         serviceScope.launch {
             gattLinkServer.linkStatus.collect { linkStatus ->
                 EcosystemStateHub.update { it.copy(tetheringStatus = linkStatus) }
+                if (::lanDiscoveryAgent.isInitialized) {
+                    lanDiscoveryAgent.refreshSnapshot()
+                }
                 if (linkStatus != LinkStatus.STARTING && linkStatus != LinkStatus.ACTIVE) {
                     cancelAssociationTimeout()
                 }
@@ -463,6 +631,13 @@ class EcosystemForegroundService : Service() {
         return granted
     }
 
+    private suspend fun grantOverlayPermissionAndPublish(): Boolean {
+        shizukuBridge.grantOverlayPermission(packageName)
+        val granted = Settings.canDrawOverlays(applicationContext)
+        EcosystemStateHub.update { it.copy(overlayPermissionGranted = granted) }
+        return granted
+    }
+
     private fun handleTetheringStatusUpdate(status: LinkStatus, detail: String?) {
         var parsedSsid: String? = null
         var parsed5Ghz: Boolean? = null
@@ -487,6 +662,9 @@ class EcosystemForegroundService : Service() {
                 hotspotBand5Ghz = parsed5Ghz ?: it.hotspotBand5Ghz,
                 lastError = errMsg ?: it.lastError
             )
+        }
+        if (::lanDiscoveryAgent.isInitialized) {
+            lanDiscoveryAgent.refreshSnapshot()
         }
     }
 
@@ -551,12 +729,30 @@ class EcosystemForegroundService : Service() {
                 if (tcpServerSocket === server) {
                     tcpServerSocket = null
                 }
+                if (::screenCaptureController.isInitialized) {
+                    screenCaptureController.hidePointerOverlay()
+                }
             }
 
             if (!destroyed.get()) {
                 delay(TCP_BIND_RETRY_MS)
             }
         }
+    }
+
+    private fun sendAuthRejectedAndClose(
+        codec: ProtocolCodec,
+        rawOut: OutputStream,
+        socket: Socket
+    ) {
+        runCatching {
+            codec.writeFrame(
+                rawOut,
+                Frame.ctrl(ControlMessage.AuthServerFinish(ok = false).encode(), urgent = true)
+            )
+            rawOut.flush()
+        }
+        runCatching { socket.close() }
     }
 
     private suspend fun handleIncomingTcpClient(socket: Socket) {
@@ -571,53 +767,91 @@ class EcosystemForegroundService : Service() {
             val rawIn = socket.getInputStream()
             val rawOut = socket.getOutputStream()
 
-            val nonce = authManager.generateChallenge()
-            val challengeBytes = ControlMessage.AuthChallenge(nonce).encode()
-            codec.writeFrame(rawOut, Frame.ctrl(challengeBytes, urgent = true))
+            val serverNonce = authManager.generateChallenge()
+            val ephemeralKeyPair = EphemeralP256KeyPair.generate()
+            val helloBytes = ControlMessage.AuthServerHello(
+                serverNonce = serverNonce,
+                serverEphemeralPubkey = ephemeralKeyPair.publicKeyBytes
+            ).encode()
+            codec.writeFrame(rawOut, Frame.ctrl(helloBytes, urgent = true))
             rawOut.flush()
 
-            val responseFrame = codec.readFrame(rawIn, usePool = false)
-            if (responseFrame.channelId != ProtocolConstants.CHANNEL_CTRL ||
-                responseFrame.streamId.toInt() != 0
+            val finishFrame = codec.readFrame(rawIn, usePool = false)
+            if (finishFrame.channelId != ProtocolConstants.CHANNEL_CTRL ||
+                finishFrame.streamId.toInt() != 0
             ) {
-                codec.writeFrame(
-                    rawOut,
-                    Frame.ctrl(ControlMessage.AuthResult(ok = false).encode(), urgent = true)
-                )
-                rawOut.flush()
-                runCatching { socket.close() }
+                sendAuthRejectedAndClose(codec, rawOut, socket)
                 return
             }
 
-            val msg = ControlMessage.decode(responseFrame.payload, 0, responseFrame.payloadLength)
-            if (msg !is ControlMessage.AuthResponse) {
-                codec.writeFrame(
-                    rawOut,
-                    Frame.ctrl(ControlMessage.AuthResult(ok = false).encode(), urgent = true)
-                )
-                rawOut.flush()
-                runCatching { socket.close() }
+            val msg = ControlMessage.decode(finishFrame.payload, 0, finishFrame.payloadLength)
+            if (msg !is ControlMessage.AuthClientFinish) {
+                sendAuthRejectedAndClose(codec, rawOut, socket)
                 return
             }
 
-            val verified = authManager.verifyChallengeResponse(
-                nonce = nonce,
-                pubkey = msg.pubkey,
-                signature = msg.signature,
+            val sharedSecret = runCatching {
+                ephemeralKeyPair.computeSharedSecret(msg.clientEphemeralPubkey)
+            }.getOrNull()
+            if (sharedSecret == null) {
+                EcosystemStateHub.setError("Invalid peer ECDH key ($peerAddr)")
+                sendAuthRejectedAndClose(codec, rawOut, socket)
+                return
+            }
+
+            val transcriptC = SessionCrypto.computeClientTranscript(
+                serverNonce = serverNonce,
+                serverEphemeralPubkey = ephemeralKeyPair.publicKeyBytes,
+                clientNonce = msg.clientNonce,
+                clientEphemeralPubkey = msg.clientEphemeralPubkey
+            )
+            val clientAuthMessage = SessionCrypto.buildClientAuthMessage(transcriptC)
+            val verified = authManager.verifySignedMessage(
+                pubkey = msg.clientPubkey,
+                message = clientAuthMessage,
+                signature = msg.clientSignature,
                 allowTrustOnFirstUse = true
             )
+            if (!verified) {
+                sharedSecret.fill(0)
+                EcosystemStateHub.setError("Rejected unauthenticated peer ($peerAddr)")
+                sendAuthRejectedAndClose(codec, rawOut, socket)
+                return
+            }
+
+            val serverPubkey = authManager.getOrCreateLocalIdentityPublicKey()
+            val transcriptFull = SessionCrypto.computeFullTranscript(
+                serverNonce = serverNonce,
+                serverEphemeralPubkey = ephemeralKeyPair.publicKeyBytes,
+                clientNonce = msg.clientNonce,
+                clientEphemeralPubkey = msg.clientEphemeralPubkey,
+                clientPubkey = msg.clientPubkey,
+                serverPubkey = serverPubkey
+            )
+            val keys = SessionCrypto.deriveSessionKeys(
+                sharedSecret = sharedSecret,
+                transcriptFull = transcriptFull
+            )
+            sharedSecret.fill(0)
+
+            val serverAuthMessage = SessionCrypto.buildServerAuthMessage(transcriptFull)
+            val serverSignature = authManager.signWithLocalIdentity(serverAuthMessage)
 
             codec.writeFrame(
                 rawOut,
-                Frame.ctrl(ControlMessage.AuthResult(ok = verified).encode(), urgent = true)
+                Frame.ctrl(
+                    ControlMessage.AuthServerFinish(
+                        ok = true,
+                        serverPubkey = serverPubkey,
+                        serverSignature = serverSignature,
+                        serverVerifyMac = keys.serverVerifyMac
+                    ).encode(),
+                    urgent = true
+                )
             )
             rawOut.flush()
 
-            if (!verified) {
-                EcosystemStateHub.setError("Rejected unauthenticated peer ($peerAddr)")
-                runCatching { socket.close() }
-                return
-            }
+            codec.enableEncryption(SessionCipher.forServer(keys))
 
             socket.soTimeout = 0
             cancelAssociationTimeout()
@@ -637,7 +871,8 @@ class EcosystemForegroundService : Service() {
                         is ControlMessage.Ack,
                         is ControlMessage.DeviceStatus,
                         is ControlMessage.StreamReq,
-                        is ControlMessage.StreamStop -> {
+                        is ControlMessage.StreamStop,
+                        is ControlMessage.StreamKeyframeReq -> {
                             screenCaptureController.handleControlMessage(msg, mux)
                         }
 
@@ -665,14 +900,28 @@ class EcosystemForegroundService : Service() {
                             dockController.handleIncomingFrame(frame, mux)
                         }
 
+                        ProtocolConstants.CHANNEL_CONTINUITY -> {
+                            continuityController.handleIncomingFrame(frame, mux)
+                        }
+
+                        ProtocolConstants.CHANNEL_FILE_DROP -> {
+                            fileDropController.handleIncomingFrame(frame, mux)
+                        }
+
                         else -> mux.recycle(frame)
                     }
                 }
 
-                override suspend fun onStreamAborted(streamId: Int, reason: String) {
-                    clipboardSyncManager.abortStream(streamId)
-                    fileRpcController.abortStream(streamId)
-                    dockController.abortStream(streamId)
+                override suspend fun onStreamAborted(channelId: Byte, streamId: Int, reason: String) {
+                    when (channelId) {
+                        ProtocolConstants.CHANNEL_CLIP_META,
+                        ProtocolConstants.CHANNEL_CLIP_DATA -> clipboardSyncManager.abortStream(streamId)
+                        ProtocolConstants.CHANNEL_FILES -> fileRpcController.abortStream(streamId)
+                        ProtocolConstants.CHANNEL_DOCK -> dockController.abortStream(streamId)
+                        ProtocolConstants.CHANNEL_CONTINUITY -> continuityController.abortStream(streamId)
+                        ProtocolConstants.CHANNEL_FILE_DROP -> fileDropController.abortStream(streamId)
+                        else -> Unit
+                    }
                 }
 
                 override suspend fun onDisconnected(error: Throwable?) {
@@ -681,12 +930,16 @@ class EcosystemForegroundService : Service() {
                         activeMultiplexer = null
                         hidController.onTcpConnectionChanged(false)
                         screenCaptureController.stopStream()
+                        screenCaptureController.hidePointerOverlay()
                         fileRpcController.reset()
                         dockController.reset()
+                        continuityController.reset()
+                        fileDropController.reset()
                         EcosystemStateHub.update {
                             it.copy(
                                 tcpConnected = false,
                                 tcpAuthenticated = false,
+                                tcpEncrypted = false,
                                 peerAddress = null,
                                 hidFallbackActive = false,
                                 isStreaming = false
@@ -697,7 +950,12 @@ class EcosystemForegroundService : Service() {
                 }
             }
 
-            val mux = Multiplexer(socket = socket, parentScope = serviceScope, listener = listener)
+            val mux = Multiplexer(
+                socket = socket,
+                parentScope = serviceScope,
+                listener = listener,
+                codec = codec
+            )
             activeMultiplexer = mux
             muxDeferred.complete(mux)
             hidController.onTcpConnectionChanged(true)
@@ -706,6 +964,7 @@ class EcosystemForegroundService : Service() {
                 it.copy(
                     tcpConnected = true,
                     tcpAuthenticated = true,
+                    tcpEncrypted = codec.isEncrypted(),
                     peerAddress = peerAddr,
                     pairedKeyFingerprint = fingerprint,
                     hidFallbackActive = !it.hidConnected,
@@ -714,6 +973,7 @@ class EcosystemForegroundService : Service() {
             }
             refreshNotification()
             sendDeviceStatus(mux)
+            continuityController.onTcpConnected(mux)
         } catch (t: Throwable) {
             Log.w(TAG, "TCP client handshake failed ($peerAddr): ${t.message}")
             runCatching { socket.close() }
@@ -815,6 +1075,8 @@ class EcosystemForegroundService : Service() {
         val summary = buildString {
             when {
                 snap.isStreaming -> append("Streaming ${snap.streamWidth}x${snap.streamHeight}")
+                snap.tcpAuthenticated && snap.tetheringStatus != LinkStatus.ACTIVE ->
+                    append("Wi-Fi LAN • ${snap.peerAddress ?: "Connected"}")
                 snap.tcpAuthenticated -> append("Connected to Linux PC")
                 snap.tetheringStatus == LinkStatus.ACTIVE -> append("5 GHz Hotspot Active")
                 snap.bleActive -> append("BLE GATT Standby")
@@ -874,5 +1136,14 @@ class EcosystemForegroundService : Service() {
         const val ACTION_SYNC_CLIPBOARD = "com.controid.ACTION_SYNC_CLIPBOARD"
         const val ACTION_REFRESH_PERMISSIONS = "com.controid.ACTION_REFRESH_PERMISSIONS"
         const val ACTION_STOP_SERVICE = "com.controid.ACTION_STOP_SERVICE"
+        const val ACTION_STOP_FIND_PHONE = "com.controid.ACTION_STOP_FIND_PHONE"
+        const val ACTION_SEND_HANDOFF_URL = "com.controid.ACTION_SEND_HANDOFF_URL"
+        const val ACTION_SEND_SHARED_TEXT = "com.controid.ACTION_SEND_SHARED_TEXT"
+        const val ACTION_SEND_FILE_URIS = "com.controid.ACTION_SEND_FILE_URIS"
+
+        const val EXTRA_HANDOFF_URL = "com.controid.EXTRA_HANDOFF_URL"
+        const val EXTRA_HANDOFF_TITLE = "com.controid.EXTRA_HANDOFF_TITLE"
+        const val EXTRA_SHARED_TEXT = "com.controid.EXTRA_SHARED_TEXT"
+        const val EXTRA_FILE_URIS = "com.controid.EXTRA_FILE_URIS"
     }
 }

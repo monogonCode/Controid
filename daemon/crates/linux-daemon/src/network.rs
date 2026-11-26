@@ -29,6 +29,8 @@ const NM_DBUS_TIMEOUT: Duration = Duration::from_secs(6);
 
 const NM_DEVICE_TYPE_WIFI: u32 = 2;
 
+const NM_STATE_CONNECTED_SITE: u32 = 60;
+
 const NM_DEVICE_STATE_UNKNOWN: u32 = 0;
 const NM_DEVICE_STATE_UNMANAGED: u32 = 10;
 const NM_DEVICE_STATE_UNAVAILABLE: u32 = 20;
@@ -233,7 +235,7 @@ pub async fn get_active_wifi_gateway(conn: &zbus::Connection, ssid: &str) -> Res
                         .await
                 {
                     let trimmed = gw.trim();
-                    if !trimmed.is_empty() {
+                    if !trimmed.is_empty() && trimmed != "0.0.0.0" {
                         return Ok(Some(trimmed.to_string()));
                     }
                 }
@@ -250,7 +252,7 @@ pub async fn get_active_wifi_gateway(conn: &zbus::Connection, ssid: &str) -> Res
                             .get("next-hop")
                             .and_then(|v| <&str>::try_from(v).ok())
                             .map(str::trim)
-                            .filter(|s| !s.is_empty())
+                            .filter(|s| !s.is_empty() && *s != "0.0.0.0")
                         {
                             return Ok(Some(nh.to_string()));
                         }
@@ -260,7 +262,37 @@ pub async fn get_active_wifi_gateway(conn: &zbus::Connection, ssid: &str) -> Res
         }
     }
 
-    Ok(read_proc_net_route_gateway())
+    let allow_wired_fallback = ssid.trim().is_empty();
+    Ok(read_proc_net_route_gateway(allow_wired_fallback))
+}
+
+pub async fn wait_for_wifi_ipv4_gateway(
+    conn: &zbus::Connection,
+    ssid: &str,
+    timeout: Duration,
+) -> Result<Option<String>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(gw) = get_active_wifi_gateway(conn, ssid).await? {
+            return Ok(Some(gw));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(None);
+        }
+        let step = (deadline - now).min(Duration::from_millis(250));
+        tokio::time::sleep(step).await;
+    }
+}
+
+pub async fn has_active_lan_uplink(conn: &zbus::Connection) -> bool {
+    if is_nm_available(conn).await
+        && let Ok(state) = get_prop::<u32>(conn, NM_PATH, NM_IFACE, "State").await
+        && state >= NM_STATE_CONNECTED_SITE
+    {
+        return true;
+    }
+    read_proc_net_route_gateway(true).is_some()
 }
 
 async fn find_saved_connection(conn: &zbus::Connection, ssid: &str) -> Result<OwnedObjectPath> {
@@ -753,7 +785,11 @@ async fn connect_hotspot_ssid_iwd(dev: &str, ssid: &str, timeout_secs: u64) -> R
     }
 }
 
-fn parse_proc_net_route_gateway(content: &str, is_wireless: impl Fn(&str) -> bool) -> Option<String> {
+fn parse_proc_net_route_gateway(
+    content: &str,
+    is_wireless: impl Fn(&str) -> bool,
+    allow_wired_fallback: bool,
+) -> Option<String> {
     let mut fallback_gw: Option<String> = None;
 
     for line in content.lines().skip(1) {
@@ -784,20 +820,84 @@ fn parse_proc_net_route_gateway(content: &str, is_wireless: impl Fn(&str) -> boo
         if is_wireless(iface) {
             return Some(ip.to_string());
         }
-        if fallback_gw.is_none() {
+        if allow_wired_fallback && fallback_gw.is_none() {
             fallback_gw = Some(ip.to_string());
         }
     }
 
-    fallback_gw
+    if allow_wired_fallback {
+        fallback_gw
+    } else {
+        None
+    }
 }
 
-fn read_proc_net_route_gateway() -> Option<String> {
+fn read_proc_net_route_gateway(allow_wired_fallback: bool) -> Option<String> {
     let content = std::fs::read_to_string("/proc/net/route").ok()?;
-    parse_proc_net_route_gateway(&content, |iface| {
-        Path::new("/sys/class/net").join(iface).join("wireless").exists()
-            || Path::new("/sys/class/net").join(iface).join("phy80211").exists()
-    })
+    parse_proc_net_route_gateway(
+        &content,
+        |iface| {
+            Path::new("/sys/class/net").join(iface).join("wireless").exists()
+                || Path::new("/sys/class/net").join(iface).join("phy80211").exists()
+        },
+        allow_wired_fallback,
+    )
+}
+
+pub fn is_rfc1918_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168)
+}
+
+pub fn is_vpn_interface_name(iface: &str) -> bool {
+    let lower = iface.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    [
+        "tailscale",
+        "wg",
+        "tun",
+        "tap",
+        "mullvad",
+        "proton",
+        "nordlynx",
+        "zt",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+}
+
+pub fn parse_ip_route_get_dev(output: &str) -> Option<String> {
+    let line = output.lines().find(|l| !l.trim().is_empty())?;
+    let mut tokens = line.split_whitespace();
+    while let Some(tok) = tokens.next() {
+        if tok == "dev" {
+            let iface = tokens.next()?.trim();
+            if !iface.is_empty() && iface != "\\" {
+                return Some(iface.to_owned());
+            }
+            return None;
+        }
+    }
+    None
+}
+
+pub async fn detect_vpn_route_intercept(target_ip: &str) -> Option<String> {
+    let trimmed = target_ip.trim();
+    let Ok(ip) = trimmed.parse::<Ipv4Addr>() else {
+        return None;
+    };
+    if !is_rfc1918_ipv4(ip) {
+        return None;
+    }
+    let out = run_quiet_cmd("ip", &["-o", "route", "get", trimmed], Duration::from_secs(2)).await?;
+    let dev = parse_ip_route_get_dev(&out)?;
+    if is_vpn_interface_name(&dev) {
+        Some(dev)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -824,10 +924,98 @@ eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
 wlan0\t00000000\t012BA8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0
 ";
         // 0x012BA8C0 in little-endian u32 -> bytes [C0, A8, 2B, 01] = 192.168.43.1
-        let gw = parse_proc_net_route_gateway(route_table, |iface| iface == "wlan0");
+        let gw = parse_proc_net_route_gateway(route_table, |iface| iface == "wlan0", true);
         assert_eq!(gw.as_deref(), Some("192.168.43.1"));
 
-        let wired_only = parse_proc_net_route_gateway(route_table, |_| false);
+        let wired_only = parse_proc_net_route_gateway(route_table, |_| false, true);
         assert_eq!(wired_only.as_deref(), Some("192.168.1.1"));
+
+        let wired_disallowed = parse_proc_net_route_gateway(route_table, |_| false, false);
+        assert_eq!(wired_disallowed, None);
+    }
+
+    #[test]
+    fn parse_proc_net_route_ignores_wired_eth0_when_wlan0_has_no_default_route() {
+        let route_table = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
+wlan0\t002BA8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0
+";
+        assert_eq!(
+            parse_proc_net_route_gateway(route_table, |iface| iface == "wlan0", false),
+            None
+        );
+        assert_eq!(
+            parse_proc_net_route_gateway(route_table, |iface| iface == "wlan0", true).as_deref(),
+            Some("192.168.1.1")
+        );
+    }
+
+    #[test]
+    fn rfc1918_ipv4_classification() {
+        assert!(is_rfc1918_ipv4(Ipv4Addr::new(10, 0, 0, 1)));
+        assert!(is_rfc1918_ipv4(Ipv4Addr::new(10, 255, 255, 254)));
+        assert!(is_rfc1918_ipv4(Ipv4Addr::new(172, 16, 0, 1)));
+        assert!(is_rfc1918_ipv4(Ipv4Addr::new(172, 31, 255, 254)));
+        assert!(is_rfc1918_ipv4(Ipv4Addr::new(192, 168, 0, 1)));
+        assert!(is_rfc1918_ipv4(Ipv4Addr::new(192, 168, 255, 254)));
+
+        assert!(!is_rfc1918_ipv4(Ipv4Addr::new(172, 15, 255, 255)));
+        assert!(!is_rfc1918_ipv4(Ipv4Addr::new(172, 32, 0, 1)));
+        assert!(!is_rfc1918_ipv4(Ipv4Addr::new(100, 64, 0, 1)));
+        assert!(!is_rfc1918_ipv4(Ipv4Addr::new(169, 254, 1, 1)));
+        assert!(!is_rfc1918_ipv4(Ipv4Addr::new(127, 0, 0, 1)));
+        assert!(!is_rfc1918_ipv4(Ipv4Addr::new(8, 8, 8, 8)));
+        assert!(!is_rfc1918_ipv4(Ipv4Addr::new(192, 167, 1, 1)));
+        assert!(!is_rfc1918_ipv4(Ipv4Addr::new(11, 0, 0, 1)));
+    }
+
+    #[test]
+    fn vpn_interface_name_detection() {
+        for vpn in [
+            "tailscale0",
+            "TAILSCALE1",
+            "wg0",
+            "wg-mullvad",
+            "tun0",
+            "tap0",
+            "mullvad-us",
+            "proton0",
+            "nordlynx",
+            "zt0",
+            "ZTC3X",
+        ] {
+            assert!(is_vpn_interface_name(vpn), "expected VPN iface for {vpn}");
+        }
+
+        for non_vpn in ["wlan0", "wlp2s0", "eth0", "enp0s31f6", "lo", "docker0", "", "  "] {
+            assert!(
+                !is_vpn_interface_name(non_vpn),
+                "expected non-VPN iface for {non_vpn}"
+            );
+        }
+    }
+
+    #[test]
+    fn ip_route_get_dev_parsing_for_vpn_and_lan() {
+        let ts_out = "192.168.1.45 via 100.100.100.100 dev tailscale0 table 52 src 100.64.0.2 uid 1000 \\    cache ";
+        let ts_dev = parse_ip_route_get_dev(ts_out).unwrap();
+        assert_eq!(ts_dev, "tailscale0");
+        assert!(is_vpn_interface_name(&ts_dev));
+
+        let wlan_out = "192.168.1.45 dev wlan0 src 192.168.1.10 uid 1000 \\    cache ";
+        let wlan_dev = parse_ip_route_get_dev(wlan_out).unwrap();
+        assert_eq!(wlan_dev, "wlan0");
+        assert!(!is_vpn_interface_name(&wlan_dev));
+
+        let wg_out = "10.0.0.5 dev wg0 table 51820 src 10.66.66.2 uid 1000";
+        let wg_dev = parse_ip_route_get_dev(wg_out).unwrap();
+        assert_eq!(wg_dev, "wg0");
+        assert!(is_vpn_interface_name(&wg_dev));
+
+        assert_eq!(parse_ip_route_get_dev(""), None);
+        assert_eq!(parse_ip_route_get_dev("RTNETLINK answers: Network is unreachable"), None);
+        assert_eq!(parse_ip_route_get_dev("192.168.1.45 dev"), None);
+        assert_eq!(parse_ip_route_get_dev("192.168.1.45 dev \\"), None);
     }
 }
